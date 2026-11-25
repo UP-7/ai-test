@@ -6,6 +6,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
 import { SessionSidebar } from '@/components/SessionSidebar';
+import { MarkdownRenderer } from '@/components/MarkdownRenderer';
 import { useSessions } from '@/hooks/useSessions';
 
 const TOOL_NAME_MAP: Record<string, string> = {
@@ -311,13 +312,23 @@ export default function HomePage() {
                                                         : 'bg-white shadow-sm border border-gray-100 text-gray-700'
                                                 }`}
                                             >
-                                                {message.parts
-                                                    .filter((part) => part.type === 'text')
-                                                    .map((part, index) => (
-                                                        <span key={index}>
-                                                            {(part as { text: string }).text}
-                                                        </span>
-                                                    ))}
+                                                {message.role === 'user'
+                                                    ? /* 用户消息：纯文本，保持原样 */
+                                                      message.parts
+                                                          .filter((part) => part.type === 'text')
+                                                          .map((part, index) => (
+                                                              <span key={index}>
+                                                                  {(part as { text: string }).text}
+                                                              </span>
+                                                          ))
+                                                    : /* AI 回复：Markdown 渲染 */
+                                                      (() => {
+                                                          const text = message.parts
+                                                              .filter((part) => part.type === 'text')
+                                                              .map((part) => (part as { text: string }).text)
+                                                              .join('');
+                                                          return text ? <MarkdownRenderer content={text} /> : null;
+                                                      })()}
                                             </div>
                                         </div>
                                     </div>
