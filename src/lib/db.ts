@@ -51,6 +51,7 @@ const db =
                 session_id TEXT NOT NULL CHECK(length(session_id) > 0),
                 role       TEXT NOT NULL,
                 parts      TEXT NOT NULL,
+                metadata   TEXT,
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
@@ -63,6 +64,9 @@ const db =
         // SQLite 不支持 ALTER TABLE ADD CONSTRAINT，只能建新表 → 拷贝 → 换名。
         // 用 sqlite_master.sql 中是否含 'CHECK(length(id)' 作为幂等判据。
         migrateAddIdCheck(instance);
+
+        // ---------- 迁移：给 messages 补 metadata 列（附件元数据等） ----------
+        migrateAddMessageMetadata(instance);
 
         return instance;
     })();
@@ -106,6 +110,7 @@ function migrateAddIdCheck(instance: Database.Database): void {
                 session_id TEXT NOT NULL CHECK(length(session_id) > 0),
                 role       TEXT NOT NULL,
                 parts      TEXT NOT NULL,
+                metadata   TEXT,
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             )`,
@@ -146,6 +151,18 @@ function migrateAddIdCheck(instance: Database.Database): void {
         CREATE INDEX IF NOT EXISTS idx_messages_session
             ON messages(session_id, created_at);
     `);
+}
+
+/**
+ * 一次性迁移：给 messages 表补 metadata 列。
+ * SQLite 支持 ADD COLUMN，用 PRAGMA table_info 判断是否已有该列，幂等。
+ */
+function migrateAddMessageMetadata(instance: Database.Database): void {
+    const cols = instance.prepare(`PRAGMA table_info(messages)`).all() as {
+        name: string;
+    }[];
+    if (cols.some((c) => c.name === 'metadata')) return;
+    instance.exec(`ALTER TABLE messages ADD COLUMN metadata TEXT;`);
 }
 
 if (process.env.NODE_ENV !== 'production') globalThis.__chatDb = db;
@@ -272,31 +289,50 @@ export const messagesRepo = {
     listBySession(sessionId: string): UIMessage[] {
         const rows = db
             .prepare(
-                'SELECT id, role, parts FROM messages WHERE session_id = ? ORDER BY created_at ASC'
+                'SELECT id, role, parts, metadata FROM messages WHERE session_id = ? ORDER BY created_at ASC'
             )
-            .all(sessionId) as { id: string; role: string; parts: string }[];
+            .all(sessionId) as {
+                id: string;
+                role: string;
+                parts: string;
+                metadata: string | null;
+            }[];
 
-        return rows.map((r) => ({
-            id: r.id,
-            role: r.role as UIMessage['role'],
-            parts: JSON.parse(r.parts),
-        })) as UIMessage[];
+        return rows.map((r) => {
+            const msg = {
+                id: r.id,
+                role: r.role as UIMessage['role'],
+                parts: JSON.parse(r.parts),
+            } as UIMessage;
+
+            // metadata 是可选列（旧数据为 NULL），解析失败时忽略而不是让整个会话挂掉
+            if (r.metadata) {
+                try {
+                    (msg as { metadata?: unknown }).metadata = JSON.parse(r.metadata);
+                } catch {
+                    /* 坏数据直接丢弃 */
+                }
+            }
+            return msg;
+        });
     },
 
     upsert(sessionId: string, message: UIMessage): void {
         // 兜底：绝不允许空/未定义的 id 作为主键，否则会互相覆盖。
         const id = message.id && message.id.length > 0 ? message.id : genId();
         db.prepare(
-            `INSERT INTO messages (id, session_id, role, parts, created_at)
-             VALUES (?, ?, ?, ?, ?)
+            `INSERT INTO messages (id, session_id, role, parts, metadata, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                 role = excluded.role,
-                parts = excluded.parts`
+                parts = excluded.parts,
+                metadata = excluded.metadata`
         ).run(
             id,
             sessionId,
             message.role,
             JSON.stringify(message.parts ?? []),
+            message.metadata === undefined ? null : JSON.stringify(message.metadata),
             Date.now()
         );
     },
@@ -305,12 +341,19 @@ export const messagesRepo = {
         const tx = db.transaction((msgs: UIMessage[]) => {
             db.prepare('DELETE FROM messages WHERE session_id = ?').run(sessionId);
             const stmt = db.prepare(
-                'INSERT INTO messages (id, session_id, role, parts, created_at) VALUES (?, ?, ?, ?, ?)'
+                'INSERT INTO messages (id, session_id, role, parts, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?)'
             );
             let ts = Date.now();
             for (const m of msgs) {
                 const id = m.id && m.id.length > 0 ? m.id : genId();
-                stmt.run(id, sessionId, m.role, JSON.stringify(m.parts ?? []), ts++);
+                stmt.run(
+                    id,
+                    sessionId,
+                    m.role,
+                    JSON.stringify(m.parts ?? []),
+                    m.metadata === undefined ? null : JSON.stringify(m.metadata),
+                    ts++
+                );
             }
         });
         tx(messages);

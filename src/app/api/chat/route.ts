@@ -18,6 +18,14 @@ import { memoryContext } from "@/lib/memory";
 import { agentTools } from "@/lib/tools/agents";
 import { sessionsRepo, messagesRepo } from "@/lib/db";
 import { getCurrentUser } from "@/lib/auth";
+import {
+    createAttachmentTools,
+    readAttachmentText,
+    isTextFile,
+    humanSize,
+    MAX_CHARS_PER_FILE,
+    type Attachment,
+} from "@/lib/tools/attachment";
 
 // ========== LLM 配置 ==========
 
@@ -30,18 +38,135 @@ const MODEL = process.env.LLM_MODEL ?? "deepseek-v4-pro";
 
 // ========== 工具集 ==========
 
-/** 为当前登录用户构造工具集（memory 类工具需要按用户隔离） */
-const buildTools = (userId: string) => ({
+/** 为当前登录用户构造工具集（memory / attachment 类工具需要按用户隔离） */
+const buildTools = (userId: string, attachments: Attachment[]) => ({
     getWeather: getWeatherTool,
     caculator: caculatorTool,
     search: searchTool,
     terminal: terminalTool,
     ...createMemoryTools(userId),
+    ...createAttachmentTools(userId, attachments),
     ...agentTools,
     ...fileTools,
     ...gitTools,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
 }) as Record<string, any>;
+
+// ========== 附件处理 ==========
+//
+// 策略（A + C 混合）：
+// 1. 本轮刚上传的附件 → 直接读内容注入。用户刚传完就想要答案，
+//    不该多花一次工具往返，也不给模型"偷懒不读"的机会。
+// 2. 历史消息里的附件 → 只给一行清单（名字 + id），不注入内容。
+//    模型需要时自己调 readAttachment 工具去取。
+//    这样问"今天天气"这类无关问题时，不会为历史文件付任何 token。
+
+/** 单次请求所有附件合计最多注入的字符数（防止一次传 5 个大文件撑爆上下文） */
+const MAX_CHARS_TOTAL = 24000;
+
+/** 从一条消息里取出附件列表 */
+function attachmentsOf(message: UIMessage | undefined): Attachment[] {
+    if (!message) return [];
+    return (message.metadata as { attachments?: Attachment[] } | undefined)?.attachments ?? [];
+}
+
+/**
+ * 收集历史消息中的附件（不含当前消息），用于：
+ * - 构建 readAttachment 工具的白名单
+ * - 生成给模型的附件清单
+ * 按 path 去重，保留最近出现的在前。
+ */
+function collectHistoryAttachments(history: UIMessage[]): Attachment[] {
+    const seen = new Set<string>();
+    const result: Attachment[] = [];
+
+    for (let i = history.length - 1; i >= 0; i--) {
+        const m = history[i];
+        if (m.role !== 'user') continue;
+        for (const att of attachmentsOf(m)) {
+            if (!att?.path || !att?.id || seen.has(att.path)) continue;
+            seen.add(att.path);
+            result.push(att);
+        }
+    }
+    return result;
+}
+
+/**
+ * 读取本轮附件内容，构建注入 LLM 的上下文文本。
+ * 受 MAX_CHARS_TOTAL 总量预算约束，超出的只报存在、不展开内容。
+ */
+async function buildCurrentTurnContext(
+    userId: string,
+    attachments: Attachment[]
+): Promise<string> {
+    if (attachments.length === 0) return '';
+
+    const parts: string[] = [];
+    let used = 0;
+    let skipped = 0;
+
+    for (let i = 0; i < attachments.length; i++) {
+        const att = attachments[i];
+
+        // 总量预算用尽：剩下的不再读内容，只统计数量
+        if (used >= MAX_CHARS_TOTAL) {
+            skipped = attachments.length - i;
+            break;
+        }
+
+        if (att.type.startsWith('image/')) {
+            // 注：DeepSeek 文字模型不支持直接看图片，这里只做文字描述。
+            // 换成支持视觉的模型后，可以在这里改为 image part。
+            parts.push(`[📷 图片附件: ${att.name} (${att.type}, ${humanSize(att.size)})]`);
+            continue;
+        }
+
+        if (!isTextFile(att.type)) {
+            parts.push(
+                `[📎 附件: ${att.name} (${att.type}, ${humanSize(att.size)}) — 无法读取内容]`
+            );
+            continue;
+        }
+
+        const budget = Math.min(MAX_CHARS_PER_FILE, MAX_CHARS_TOTAL - used);
+        const r = await readAttachmentText(userId, att, budget);
+
+        if (r.error) {
+            parts.push(`[📎 附件: ${att.name} — ${r.error}]`);
+            continue;
+        }
+
+        used += r.content?.length ?? 0;
+        const tail = r.truncated ? `\n... [已截断，原文共 ${r.totalChars} 字符]` : '';
+        parts.push(`📄 文件: ${att.name}\n\`\`\`\n${r.content}${tail}\n\`\`\``);
+    }
+
+    if (skipped > 0) {
+        parts.push(`[📎 另有 ${skipped} 个附件因长度限制未展开，可用 readAttachment 按需读取]`);
+    }
+
+    return '\n\n---\n用户本次上传了以下文件：\n' + parts.join('\n\n');
+}
+
+/**
+ * 为历史附件生成清单文本（不含内容）。
+ * 模型据此知道"有哪些文件可读"，以及读取时该用哪个 id。
+ */
+function buildHistoryAttachmentList(attachments: Attachment[]): string {
+    if (attachments.length === 0) return '';
+
+    const lines = attachments.map(
+        (a) => `- ${a.name}（${a.type}, ${humanSize(a.size)}）id=${a.id}`
+    );
+
+    return (
+        '\n\n【本次对话中早先上传的文件】\n' +
+        lines.join('\n') +
+        '\n如果用户的问题涉及这些文件，调用 readAttachment({ attachmentId }) 读取内容；' +
+        '与文件无关的问题不要调用。'
+    );
+}
 
 // ========== API Route ==========
 
@@ -49,8 +174,6 @@ export const POST = async (req: Request) => {
     try {
         const user = await getCurrentUser();
         if (!user) return new Response("Unauthorized", { status: 401 });
-
-        const tools = buildTools(user.id);
 
         const body = await req.json();
         const { sessionId, message } = body as {
@@ -74,6 +197,27 @@ export const POST = async (req: Request) => {
         const history = messagesRepo.listBySession(sessionId);
         const allMessages: UIMessage[] = [...history, message];
 
+        // 本轮上传的附件：直接读内容注入
+        const currentAttachments = attachmentsOf(message);
+        // 历史附件：只做清单 + 工具白名单，按需读取
+        const historyAttachments = collectHistoryAttachments(history);
+
+        // 路径合法性由 resolveAttachmentPath 统一兜底（防 ../ 穿越），
+        // 这里再做一次快速前缀检查，让伪造请求尽早被拒。
+        for (const att of currentAttachments) {
+            if (!att.path?.startsWith(user.id + '/')) {
+                return new Response("Forbidden: invalid attachment path", { status: 403 });
+            }
+        }
+
+        console.log(
+            '[chat API] 本轮附件:', currentAttachments.length,
+            '| 历史可读附件:', historyAttachments.length
+        );
+
+        // 工具集：把历史附件作为 readAttachment 的白名单传进去
+        const tools = buildTools(user.id, historyAttachments);
+
         // 立即持久化用户消息
         messagesRepo.upsert(sessionId, message);
 
@@ -91,8 +235,28 @@ export const POST = async (req: Request) => {
             sessionsRepo.touch(sessionId);
         }
 
+        // 只读「本轮」附件内容注入；历史附件交给模型按需调工具
+        const attachmentContext = await buildCurrentTurnContext(user.id, currentAttachments);
+        if (attachmentContext) {
+            console.log('[chat API] 本轮附件上下文长度:', attachmentContext.length);
+        }
+
         const modelMessages = await convertToModelMessages(allMessages);
+
+        // 如果有附件上下文，追加到最后一条用户消息中
+        if (attachmentContext && modelMessages.length > 0) {
+            const lastMsg = modelMessages[modelMessages.length - 1];
+            if (lastMsg.role === 'user') {
+                if (typeof lastMsg.content === 'string') {
+                    lastMsg.content = lastMsg.content + attachmentContext;
+                } else if (Array.isArray(lastMsg.content)) {
+                    lastMsg.content.push({ type: 'text', text: attachmentContext });
+                }
+            }
+        }
+
         const memory = memoryContext(user.id);
+        const attachmentList = buildHistoryAttachmentList(historyAttachments);
 
         const result = streamText({
             model: deepseek.chat(MODEL),
@@ -109,6 +273,12 @@ export const POST = async (req: Request) => {
 - readFile(path) - 读取文件
 - writeFile(path, content) - 写入文件
 - listFiles(dir) - 列出文件
+
+【用户上传的附件】
+- readAttachment(attachmentId) - 读取用户上传的附件内容
+- 本轮刚上传的附件内容已直接附在用户消息里，不需要调用工具
+- 早先上传的附件只给了清单，用户问到时才用 readAttachment 按 id 读取
+- 不要用 readFile 去猜附件路径，附件只能通过 readAttachment 访问
 
 【记忆系统】
 - remember(type, content) - 记住用户偏好或事实。当用户明确说"记住xxx"或表达偏好时使用
@@ -129,7 +299,7 @@ export const POST = async (req: Request) => {
 
 【规则】：
 - 禁止编造数据
-- 用户表达偏好时，主动用 remember 工具记住${memory}`,
+- 用户表达偏好时，主动用 remember 工具记住${memory}${attachmentList}`,
             messages: modelMessages,
             tools,
             stopWhen: stepCountIs(8),

@@ -7,6 +7,7 @@ import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
 import { SessionSidebar } from '@/components/SessionSidebar';
 import { MarkdownRenderer } from '@/components/MarkdownRenderer';
+import { FileUpload, type UploadedFile } from '@/components/FileUpload';
 import { useSessions } from '@/hooks/useSessions';
 
 const TOOL_NAME_MAP: Record<string, string> = {
@@ -17,6 +18,7 @@ const TOOL_NAME_MAP: Record<string, string> = {
     readFile: '读取文件',
     writeFile: '写入文件',
     listFiles: '列出文件',
+    readAttachment: '📎 读取附件',
     remember: '记忆存储',
     recall: '回忆信息',
     codeReview: '代码审查',
@@ -40,6 +42,7 @@ const TOOL_STATE_MAP: Record<string, { text: string; color: string }> = {
 };
 
 // 只发 sessionId + 最后一条 message 给后端（Level 3 无状态传输）
+// 注：附件元数据通过 message.metadata 携带，不再需要模块级变量桥接
 const chatTransport = new DefaultChatTransport({
     api: '/api/chat',
     prepareSendMessagesRequest: ({ id, messages }) => ({
@@ -53,6 +56,7 @@ const chatTransport = new DefaultChatTransport({
 export default function HomePage() {
     const router = useRouter();
     const [input, setInput] = useState('');
+    const [attachments, setAttachments] = useState<UploadedFile[]>([]);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [username, setUsername] = useState<string | null>(null);
     const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -165,12 +169,34 @@ export default function HomePage() {
         router.refresh();
     };
 
+    /** 发送消息（带附件） */
+    const handleSend = () => {
+        if (!input.trim() && attachments.length === 0) return;
+        const text = input.trim() || '请分析这些文件';
+
+        // 附件元数据挂到 message.metadata 上：
+        // - 随消息一起发给后端（chat API 从 message.metadata 读取）
+        // - 随消息一起落库，刷新页面/切会话后仍能显示
+        // previewUrl 是临时 blob URL，不持久化
+        const metaAttachments = attachments.map((att) => ({
+            id: att.id,
+            name: att.name,
+            type: att.type,
+            size: att.size,
+            path: att.path,
+        }));
+
+        sendMessage({
+            text,
+            metadata: metaAttachments.length > 0 ? { attachments: metaAttachments } : undefined,
+        });
+        setAttachments([]);
+    };
+
     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
-            if (input.trim()) {
-                sendMessage({ text: input });
-            }
+            handleSend();
         }
     };
 
@@ -313,14 +339,50 @@ export default function HomePage() {
                                                 }`}
                                             >
                                                 {message.role === 'user'
-                                                    ? /* 用户消息：纯文本，保持原样 */
-                                                      message.parts
-                                                          .filter((part) => part.type === 'text')
-                                                          .map((part, index) => (
-                                                              <span key={index}>
-                                                                  {(part as { text: string }).text}
-                                                              </span>
-                                                          ))
+                                                    ? /* 用户消息：文本 + 附件卡片 */
+                                                      (<>
+                                                          {/* 附件展示（从 message.metadata 读取） */}
+                                                          {(() => {
+                                                              const atts = (message.metadata as
+                                                                  | { attachments?: UploadedFile[] }
+                                                                  | undefined)?.attachments ?? [];
+                                                              if (atts.length === 0) return null;
+                                                              return (
+                                                                  <div className="flex flex-wrap gap-2 mb-2">
+                                                                      {atts.map((att) => (
+                                                                          <div
+                                                                              key={att.id}
+                                                                              className="flex items-center gap-2 bg-blue-500/40 rounded-lg px-2.5 py-1.5 text-xs"
+                                                                          >
+                                                                              <span className="text-base">
+                                                                                  {att.type.startsWith('image/') ? '🖼️' :
+                                                                                   att.type.startsWith('text/') || att.type.includes('json') ? '📄' :
+                                                                                   att.type.includes('pdf') ? '📕' : '📎'}
+                                                                              </span>
+                                                                              <div className="flex flex-col min-w-0">
+                                                                                  <span className="truncate max-w-[140px] text-white font-medium">
+                                                                                      {att.name}
+                                                                                  </span>
+                                                                                  <span className="text-blue-200 text-[10px]">
+                                                                                      {att.size < 1024 ? `${att.size} B` :
+                                                                                       att.size < 1024 * 1024 ? `${(att.size / 1024).toFixed(1)} KB` :
+                                                                                       `${(att.size / (1024 * 1024)).toFixed(1)} MB`}
+                                                                                  </span>
+                                                                              </div>
+                                                                          </div>
+                                                                      ))}
+                                                                  </div>
+                                                              );
+                                                          })()}
+                                                          {/* 文字内容 */}
+                                                          {message.parts
+                                                              .filter((part) => part.type === 'text')
+                                                              .map((part, index) => (
+                                                                  <span key={index}>
+                                                                      {(part as { text: string }).text}
+                                                                  </span>
+                                                              ))}
+                                                      </>)
                                                     : /* AI 回复：Markdown 渲染 */
                                                       (() => {
                                                           const text = message.parts
@@ -342,12 +404,20 @@ export default function HomePage() {
                 {/* 输入区域 */}
                 <div className='bg-white/80 backdrop-blur-sm border-t border-gray-200'>
                     <div className='max-w-4xl mx-auto px-6 py-4'>
-                        <div className='flex gap-3'>
+                        {/* 附件预览条 */}
+                        <FileUpload
+                            files={attachments}
+                            onChange={setAttachments}
+                            disabled={isLoading}
+                        />
+                        <div className='flex gap-3 items-end'>
                             <Textarea
                                 value={input}
                                 onChange={(e) => setInput(e.target.value)}
                                 onKeyDown={handleKeyDown}
-                                placeholder='输入消息… (Enter 发送，Shift+Enter 换行)'
+                                placeholder={attachments.length > 0
+                                    ? `已附加 ${attachments.length} 个文件，输入消息或直接发送…`
+                                    : '输入消息… (Enter 发送，Shift+Enter 换行)'}
                                 className='min-h-[52px] resize-none rounded-xl border-gray-200 focus:border-blue-400 focus:ring-blue-400'
                                 rows={1}
                             />
@@ -360,12 +430,8 @@ export default function HomePage() {
                                 </Button>
                             ) : (
                                 <Button
-                                    onClick={() => {
-                                        if (input.trim()) {
-                                            sendMessage({ text: input });
-                                        }
-                                    }}
-                                    disabled={!input.trim()}
+                                    onClick={handleSend}
+                                    disabled={!input.trim() && attachments.length === 0}
                                     className='bg-linear-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700 text-white rounded-xl px-6'
                                 >
                                     发送

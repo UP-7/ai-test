@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { sessionsRepo, messagesRepo } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
+import { collectAttachmentPaths, deleteAttachmentFiles } from '@/lib/tools/attachment';
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -48,6 +49,26 @@ export const DELETE = async (_req: Request, { params }: Ctx) => {
     if (!user) return NextResponse.json({ error: '未登录' }, { status: 401 });
 
     const { id } = await params;
+
+    // 校验归属：没有这一步，下面的 listBySession 会读到别人的会话内容
+    const s = sessionsRepo.get(id, user.id);
+    if (!s) return NextResponse.json({ ok: true });
+
+    // ① 必须在删库之前收集附件路径。
+    //    messages 对 sessions 有 ON DELETE CASCADE，删完就查不到了。
+    const messages = messagesRepo.listBySession(id);
+    const attachmentPaths = collectAttachmentPaths(messages);
+
+    // ② 删数据库（级联带走 messages）
     sessionsRepo.remove(id, user.id);
+
+    // ③ 清理磁盘文件：失败只记日志，不影响接口返回
+    if (attachmentPaths.length > 0) {
+        const r = await deleteAttachmentFiles(user.id, attachmentPaths);
+        console.log(
+            `[session delete] ${id} 清理附件: 成功 ${r.deleted} / 失败 ${r.failed}`
+        );
+    }
+
     return NextResponse.json({ ok: true });
 };
