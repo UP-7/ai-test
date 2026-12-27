@@ -58,3 +58,8 @@ work-reports/
 # SQLite 数据库（用户、会话、消息）
 /data/
 
+# RAG 评测运行产物（每跑一次多一个带时间戳的文件，不入库；
+# 语料 scripts/eval/corpus/ 必须提交，否则评测跑不起来）
+scripts/eval/results/
+.tmp-pdf-smoke/
+
