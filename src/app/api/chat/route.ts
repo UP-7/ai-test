@@ -26,6 +26,9 @@ import {
     MAX_CHARS_PER_FILE,
     type Attachment,
 } from "@/lib/tools/attachment";
+import { chunksRepo } from "@/lib/rag/repo";
+import { createKnowledgeTools, type KnowledgeToolContext } from "@/lib/tools/knowledge";
+import { toHistoryTurns } from "@/lib/rag/rewrite";
 
 // ========== LLM 配置 ==========
 
@@ -38,14 +41,19 @@ const MODEL = process.env.LLM_MODEL ?? "deepseek-v4-pro";
 
 // ========== 工具集 ==========
 
-/** 为当前登录用户构造工具集（memory / attachment 类工具需要按用户隔离） */
-const buildTools = (userId: string, attachments: Attachment[]) => ({
+/** 为当前登录用户构造工具集（memory / attachment / knowledge 类工具需要按用户隔离） */
+const buildTools = (
+    userId: string,
+    attachments: Attachment[],
+    knowledgeCtx: KnowledgeToolContext
+) => ({
     getWeather: getWeatherTool,
     caculator: caculatorTool,
     search: searchTool,
     terminal: terminalTool,
     ...createMemoryTools(userId),
     ...createAttachmentTools(userId, attachments),
+    ...createKnowledgeTools(knowledgeCtx),
     ...agentTools,
     ...fileTools,
     ...gitTools,
@@ -163,8 +171,9 @@ function buildHistoryAttachmentList(attachments: Attachment[]): string {
     return (
         '\n\n【本次对话中早先上传的文件】\n' +
         lines.join('\n') +
-        '\n如果用户的问题涉及这些文件，调用 readAttachment({ attachmentId }) 读取内容；' +
-        '与文件无关的问题不要调用。'
+        '\n如果用户的问题涉及这些文件：找具体信息用 searchKnowledge({ query })，' +
+        '需要通读全文用 readAttachment({ attachmentId })；' +
+        '与文件无关的问题不要调用这两个工具。'
     );
 }
 
@@ -215,8 +224,32 @@ export const POST = async (req: Request) => {
             '| 历史可读附件:', historyAttachments.length
         );
 
+        // 把本轮附件的知识库切块绑定到当前会话。
+        // 上传时还不知道会用在哪个会话，所以写的是 session_id = NULL；
+        // 这里是第一次确定归属的时机，也让「session_id 仍为 NULL」成为孤儿块的判据。
+        if (currentAttachments.length > 0) {
+            try {
+                chunksRepo.bindSession(
+                    user.id,
+                    currentAttachments.map((a) => a.id),
+                    sessionId
+                );
+            } catch (e) {
+                console.error('[chat API] 绑定切块会话失败（忽略）', e);
+            }
+        }
+
+        // 知识库工具上下文。
+        // history 传给查询改写做指代消解：用户问"那退款呢"时，光凭这三个字
+        // 检索不出任何东西，必须结合上文还原成"员工手册里的退款规则是什么"。
+        const knowledgeCtx: KnowledgeToolContext = {
+            userId: user.id,
+            sessionId,
+            history: toHistoryTurns(history),
+        };
+
         // 工具集：把历史附件作为 readAttachment 的白名单传进去
-        const tools = buildTools(user.id, historyAttachments);
+        const tools = buildTools(user.id, historyAttachments, knowledgeCtx);
 
         // 立即持久化用户消息
         messagesRepo.upsert(sessionId, message);
@@ -275,10 +308,18 @@ export const POST = async (req: Request) => {
 - listFiles(dir) - 列出文件
 
 【用户上传的附件】
-- readAttachment(attachmentId) - 读取用户上传的附件内容
+- readAttachment(attachmentId) - 整篇读取某个附件的内容
+- searchKnowledge(query) - 在所有上传的文档里检索相关片段
 - 本轮刚上传的附件内容已直接附在用户消息里，不需要调用工具
-- 早先上传的附件只给了清单，用户问到时才用 readAttachment 按 id 读取
-- 不要用 readFile 去猜附件路径，附件只能通过 readAttachment 访问
+- 早先上传的附件只给了清单，需要时按下面的规则取内容：
+  · 要通读全文（"这份文件讲了什么""帮我总结"）→ readAttachment
+  · 要找具体事实（"退款规则是什么""住宿费标准多少"）→ searchKnowledge
+  · 文档很长、或者不确定答案在哪份文件里 → 优先 searchKnowledge
+- 用 searchKnowledge 的结果回答时，要说明来源（如"根据《员工手册》第二章"），
+  不要把检索到的片段当成自己的知识凭空扩写
+- 如果检索返回"没有找到相关内容"，直接告诉用户文档里可能没有这部分信息，
+  不要编造，也不要反复检索超过 3 次
+- 不要用 readFile 去猜附件路径，附件只能通过 readAttachment / searchKnowledge 访问
 
 【记忆系统】
 - remember(type, content) - 记住用户偏好或事实。当用户明确说"记住xxx"或表达偏好时使用

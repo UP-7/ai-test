@@ -165,6 +165,113 @@ function migrateAddMessageMetadata(instance: Database.Database): void {
     instance.exec(`ALTER TABLE messages ADD COLUMN metadata TEXT;`);
 }
 
+/**
+ * RAG 知识库表：chunks（切块正文）+ chunks_fts（FTS5 全文索引）。
+ *
+ * 放在 IIFE 外部、模块级执行：全部语句幂等，dev 热重载复用缓存连接时
+ * 也能补建缺失的表，不会因为连接被缓存而跳过迁移。
+ *
+ * 几个关键决策：
+ * - session_id 允许为 NULL：上传时还不知道属于哪个会话，由 chat API 首次
+ *   使用时回填。顺带让 `session_id IS NULL` 成为「孤儿块」的判据。
+ * - FTS5 用 external content（content='chunks'）：正文只存一份，索引表只存
+ *   倒排数据，省一半空间；代价是必须自己写三个触发器维护同步。
+ * - tokenize='trigram'：默认分词器不切中文，整段中文会被当成一个 token，
+ *   导致任何中文查询都搜不到。trigram 按 3 字滑窗建索引，代价是索引膨胀
+ *   3~5 倍、且查询词必须 >= 3 个字符。
+ */
+function ensureChunkTables(instance: Database.Database): void {
+    instance.exec(`
+        CREATE TABLE IF NOT EXISTS chunks (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id        TEXT    NOT NULL CHECK(length(user_id) > 0),
+            session_id     TEXT,
+            file_id        TEXT    NOT NULL CHECK(length(file_id) > 0),
+            file_name      TEXT    NOT NULL,
+            chunk_index    INTEGER NOT NULL,
+            heading_path   TEXT,
+            content        TEXT    NOT NULL,
+            parent_content TEXT,
+            created_at     INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_chunks_user_file
+            ON chunks(user_id, file_id);
+        CREATE INDEX IF NOT EXISTS idx_chunks_user_session
+            ON chunks(user_id, session_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_file_index
+            ON chunks(file_id, chunk_index);
+    `);
+
+    // FTS5 可能在某些 better-sqlite3 构建里缺失，失败时降级为「无全文检索」
+    try {
+        instance.exec(`
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                content,
+                heading_path,
+                content='chunks',
+                content_rowid='id',
+                tokenize='trigram'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS chunks_fts_ai AFTER INSERT ON chunks BEGIN
+                INSERT INTO chunks_fts(rowid, content, heading_path)
+                VALUES (new.id, new.content, new.heading_path);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS chunks_fts_ad AFTER DELETE ON chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, content, heading_path)
+                VALUES ('delete', old.id, old.content, old.heading_path);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS chunks_fts_au AFTER UPDATE ON chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, content, heading_path)
+                VALUES ('delete', old.id, old.content, old.heading_path);
+                INSERT INTO chunks_fts(rowid, content, heading_path)
+                VALUES (new.id, new.content, new.heading_path);
+            END;
+        `);
+    } catch (err) {
+        console.error('[db] FTS5 初始化失败，全文检索将不可用:', err);
+    }
+
+    // ---------- 向量表（RAG 阶段 3） ----------
+    // SQLite 没有原生向量索引，这里就是老实存 BLOB + 检索时暴力扫描点积。
+    // 单用户几千个块的量级，全表扫一遍是毫秒级，没必要上 sqlite-vec 扩展。
+    //
+    // model 列很关键：换 embedding 模型后维度和语义空间都变了，旧向量必须
+    // 被识别出来并排除，否则检索结果会是一堆噪声。
+    instance.exec(`
+        CREATE TABLE IF NOT EXISTS chunk_vectors (
+            chunk_id   INTEGER PRIMARY KEY,
+            model      TEXT    NOT NULL,
+            dim        INTEGER NOT NULL,
+            vec        BLOB    NOT NULL,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (chunk_id) REFERENCES chunks(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_chunk_vectors_model
+            ON chunk_vectors(model);
+    `);
+}
+
+ensureChunkTables(db);
+
+/** 本机 SQLite 是否成功建起了 FTS5 索引表 */
+let _ftsAvailable: boolean | null = null;
+
+export function isFtsAvailable(): boolean {
+    if (_ftsAvailable !== null) return _ftsAvailable;
+    const row = db
+        .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'`
+        )
+        .get();
+    _ftsAvailable = Boolean(row);
+    return _ftsAvailable;
+}
+
 if (process.env.NODE_ENV !== 'production') globalThis.__chatDb = db;
 
 export { db };

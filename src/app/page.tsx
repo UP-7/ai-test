@@ -19,6 +19,7 @@ const TOOL_NAME_MAP: Record<string, string> = {
     writeFile: '写入文件',
     listFiles: '列出文件',
     readAttachment: '📎 读取附件',
+    searchKnowledge: '🔍 检索知识库',
     remember: '记忆存储',
     recall: '回忆信息',
     codeReview: '代码审查',

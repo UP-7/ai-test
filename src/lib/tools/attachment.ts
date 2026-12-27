@@ -97,6 +97,23 @@ export function collectAttachmentPaths(messages: MessageLike[]): string[] {
 }
 
 /**
+ * 从一批消息中收集所有附件 id（去重）。
+ * 用于清理知识库里对应的切块 —— chunks 表是按 file_id 组织的。
+ * 同样必须在删 session 之前调用。
+ */
+export function collectAttachmentIds(messages: MessageLike[]): string[] {
+    const ids = new Set<string>();
+
+    for (const m of messages) {
+        const atts = (m?.metadata as { attachments?: Attachment[] } | undefined)?.attachments;
+        for (const att of atts ?? []) {
+            if (att?.id) ids.add(att.id);
+        }
+    }
+    return Array.from(ids);
+}
+
+/**
  * 删除指定用户的若干附件文件。
  *
  * - 路径仍走 resolveAttachmentPath 校验：库里的数据也可能被污染过
@@ -139,7 +156,13 @@ export async function deleteAttachmentFiles(
     return { deleted, failed };
 }
 
-/** 读取单个附件的文本内容（含截断）。失败时返回错误描述而不抛异常。 */export async function readAttachmentText(
+/**
+ * 读取单个附件的文本内容（含截断）。失败时返回错误描述而不抛异常。
+ *
+ * 非纯文本（PDF/docx）读的是上传时生成的 `{file}.txt` 抽取缓存，
+ * 这样这里不需要再碰一次解析器，也避免每次提问都重新解析一遍 PDF。
+ */
+export async function readAttachmentText(
     userId: string,
     att: Attachment,
     maxChars: number = MAX_CHARS_PER_FILE
@@ -148,22 +171,30 @@ export async function deleteAttachmentFiles(
     if (!fullPath) {
         return { error: "附件路径不合法或不属于当前用户" };
     }
-    if (!isTextFile(att.type)) {
-        return { error: `该文件类型（${att.type}）无法直接读取文本内容` };
-    }
 
+    const plain = isTextFile(att.type);
+    const target = plain ? fullPath : `${fullPath}.txt`;
+
+    let raw: string;
     try {
-        const raw = await readFile(fullPath, "utf-8");
-        const truncated = raw.length > maxChars;
-        return {
-            content: truncated ? raw.slice(0, maxChars) : raw,
-            truncated,
-            totalChars: raw.length,
-        };
+        raw = await readFile(target, "utf-8");
     } catch (err) {
+        if (!plain) {
+            // 缓存不存在 = 上传时没抽取成功（扫描版 PDF、缺依赖、图片等）
+            return {
+                error: `该文件（${att.type}）没有可读取的文本内容，可能是扫描件或不支持的格式`,
+            };
+        }
         console.error(`readAttachmentText failed for ${att.name}:`, err);
         return { error: "读取失败（文件可能已被删除）" };
     }
+
+    const truncated = raw.length > maxChars;
+    return {
+        content: truncated ? raw.slice(0, maxChars) : raw,
+        truncated,
+        totalChars: raw.length,
+    };
 }
 
 // ========== 工具工厂 ==========
