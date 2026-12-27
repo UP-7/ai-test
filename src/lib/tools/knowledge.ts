@@ -34,6 +34,68 @@ export interface KnowledgeToolContext {
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 8;
 
+/**
+ * 低置信度警告文案。
+ *
+ * 为什么是「提醒」而不是在检索层直接删结果：评测数据显示，「该拒答」和
+ * 「该回答」两组的相关性分数是**重叠**的 —— 有一条该拒答的问题
+ * （"如何申请调岗"，0.1045）得分比三条该回答的还高，因为语料里确实提到过
+ * 调岗，只是没说怎么申请。光看一个分数永远分不出这两种情况，读完整段文字才行。
+ * 所以检索层只负责把疑点标出来，判断交给能读文字的这一层。
+ *
+ * 这段文案被 `scripts/rag-e2e.ts` 直接引用，**不要内联回去** ——
+ * 评测必须和生产用的是同一个字符串，否则测的是另一个系统。
+ */
+export const CONFIDENCE_WARNING =
+    "以下片段与问题的相关性较低，很可能只是碰巧提到了相同的词。" +
+    "请先确认它们是否真的回答了用户的问题：" +
+    "如果只是沾边而没有正面回答，请明确告诉用户文档中没有这部分信息，" +
+    "不要用相近的条款去推测或凑答案。";
+
+/** 检索无结果时给模型的提示，同样被端到端评测引用 */
+export const NO_RESULT_MESSAGE =
+    "知识库中没有找到相关内容，请换个说法或告知用户文档中可能没有这部分信息";
+
+/**
+ * 把检索结果组装成给模型的工具返回值。
+ *
+ * 从 tool 的 execute 里抽出来，是为了让端到端评测能复用**完全一样**的
+ * 组装逻辑。如果评测自己再拼一遍，两边迟早会漂移，到时候评测结论
+ * 就和线上行为对不上了。
+ */
+export function buildSearchPayload(
+    result: Pick<
+        Awaited<ReturnType<typeof searchKnowledge>>,
+        "hits" | "queries" | "usedVector" | "lowConfidence"
+    >,
+    opts: { knowledgeEmpty: boolean }
+): Record<string, unknown> {
+    if (result.hits.length === 0) {
+        return {
+            found: 0,
+            message: opts.knowledgeEmpty
+                ? "知识库为空，用户还没有上传文档"
+                : NO_RESULT_MESSAGE,
+            searchedQueries: result.queries,
+        };
+    }
+
+    return {
+        found: result.hits.length,
+        // 文本形式直接给模型读，比嵌套 JSON 更不容易被忽略
+        context: formatHitsForPrompt(result.hits),
+        sources: result.hits.map((h, i) => ({
+            index: i + 1,
+            file: h.fileName,
+            section: h.headingPath || undefined,
+        })),
+        searchedQueries: result.queries,
+        ...(result.lowConfidence ? { confidenceWarning: CONFIDENCE_WARNING } : {}),
+        // 只有 BM25 命中时提示一下：向量还没补齐，召回可能偏窄
+        ...(result.usedVector ? {} : { note: "语义检索暂未就绪，本次仅使用关键词检索" }),
+    };
+}
+
 export const createKnowledgeTools = (
     ctx: KnowledgeToolContext
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -99,30 +161,8 @@ ${indexed.length > 0
                     limit,
                 });
 
-                if (result.hits.length === 0) {
-                    return {
-                        found: 0,
-                        message:
-                            indexed.length === 0
-                                ? "知识库为空，用户还没有上传文档"
-                                : "知识库中没有找到相关内容，请换个说法或告知用户文档中可能没有这部分信息",
-                        searchedQueries: result.queries,
-                    };
-                }
-
-                return {
-                    found: result.hits.length,
-                    // 文本形式直接给模型读，比嵌套 JSON 更不容易被忽略
-                    context: formatHitsForPrompt(result.hits),
-                    sources: result.hits.map((h, i) => ({
-                        index: i + 1,
-                        file: h.fileName,
-                        section: h.headingPath || undefined,
-                    })),
-                    searchedQueries: result.queries,
-                    // 只有 BM25 命中时提示一下：向量还没补齐，召回可能偏窄
-                    ...(result.usedVector ? {} : { note: "语义检索暂未就绪，本次仅使用关键词检索" }),
-                };
+                // 组装逻辑抽到 buildSearchPayload，和端到端评测共用同一份
+                return buildSearchPayload(result, { knowledgeEmpty: indexed.length === 0 });
             } catch (err) {
                 // 工具抛异常会直接中断 streamText，一律转成返回值
                 console.error("[tool/searchKnowledge] 失败:", err);
