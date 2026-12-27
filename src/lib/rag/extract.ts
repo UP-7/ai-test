@@ -114,9 +114,30 @@ async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
  * 文本归一化。
  * 抽取出来的原始文本往往有大量 \r、连续空行、行尾空格和软连字符，
  * 这些噪声会直接污染切块边界和 FTS 索引，先统一清掉。
+ *
+ * ========== 为什么必须做 NFKC ==========
+ *
+ * 这一条是拿真实 PDF 跑冒烟测试才暴露出来的，**肉眼完全看不出来**：
+ *
+ *     unpdf 抽出：  "第⼀章 考勤管理"
+ *     NFKC 归一后： "第一章 考勤管理"
+ *
+ * 那个「⼀」是 U+2F00（康熙部首），不是汉字「一」U+4E00。同理
+ * 「⾏」U+2F8F ≠「行」U+884C、「⼯」U+2F2F ≠「工」U+5DE5。
+ * PDF 的字体子集里混进这类兼容字符相当常见。
+ *
+ * 不处理的后果，每一条都是静默失败：
+ *   · 标题正则里的 [一二三四五六七八九十] 匹配不到 → 章节识别全废
+ *   · 用户搜「第一章」检索不到 → 因为码位根本不同
+ *   · FTS5 和向量都按错误的字符建索引
+ *
+ * 放在 normalizeText 里是因为它是**所有格式的必经之路**（见 finish），
+ * 一处修复覆盖 pdf / docx / txt。NFKC 还会顺带统一全角英数、
+ * 兼容形态的标点，对中文正文没有副作用。
  */
 export function normalizeText(raw: string): string {
     return raw
+        .normalize("NFKC")
         .replace(/\r\n?/g, "\n")
         .replace(/\u00ad/g, "") // 软连字符
         .replace(/\u00a0/g, " ") // 不换行空格
@@ -149,15 +170,35 @@ function finish(text: string, source: ExtractSource, pages?: number): ExtractRes
 }
 
 /**
- * 加载可选依赖。
+ * 可加载的可选依赖白名单。
  *
- * 用变量做 specifier 是刻意的：这样 TS 不会在依赖未安装时报「找不到模块」，
- * webpackIgnore 则让打包器原样保留 import 交给 Node 运行时解析。
- * 依赖装好后，可以安全改成顶部静态 import。
+ * ⚠️ **安全**：这里必须是写死的字面量映射，不能退回成「接受任意字符串做
+ * import specifier」。原先的实现签名是 `loadOptional(name: string)`，
+ * 虽然当时所有调用点传的都是常量，但只要有人日后把一个用户可控的值接进来
+ * （比如从文件元数据里读解析器名），就是一个现成的 RCE ——
+ * `import()` 能执行任意可解析到的模块。
+ *
+ * 用变量做 specifier 本身是刻意的（依赖未安装时 TS 不报「找不到模块」，
+ * webpackIgnore 让打包器原样保留交给 Node 运行时解析），
+ * 但「变量」必须来自这张表，而不是来自调用方。
  */
-async function loadOptional<T>(name: string): Promise<T | null> {
+const OPTIONAL_DEPS = {
+    unpdf: "unpdf",
+    mammoth: "mammoth",
+} as const;
+
+type OptionalDep = keyof typeof OPTIONAL_DEPS;
+
+/**
+ * 加载可选依赖。只接受白名单里的键，调用方无法传入任意模块名。
+ *
+ * 依赖装好后可以改成顶部静态 import，届时这个函数连同白名单一起删掉即可。
+ */
+async function loadOptional<T>(dep: OptionalDep): Promise<T | null> {
+    const specifier = OPTIONAL_DEPS[dep];
+    if (!specifier) return null;
     try {
-        return (await import(/* webpackIgnore: true */ name)) as T;
+        return (await import(/* webpackIgnore: true */ specifier)) as T;
     } catch {
         return null;
     }
@@ -188,9 +229,31 @@ async function extractPdf(absPath: string): Promise<ExtractResult> {
     }
 
     const buf = await readFile(absPath);
-    const pdf = await unpdf.getDocumentProxy(new Uint8Array(buf));
-    const { text, totalPages } = await unpdf.extractText(pdf, { mergePages: true });
-    return finish(text ?? "", "pdf", totalPages);
+    try {
+        const pdf = await unpdf.getDocumentProxy(new Uint8Array(buf));
+        const { text, totalPages } = await unpdf.extractText(pdf, { mergePages: true });
+        return finish(text ?? "", "pdf", totalPages);
+    } catch (e) {
+        const msg = e instanceof Error ? `${e.message} ${String(e.cause ?? "")}` : String(e);
+
+        // unpdf v3 捆绑的 PDF.js 用了 ES2025 Iterator Helpers，Node < 22 没有
+        // `Iterator` 全局对象，一调用就抛 ReferenceError。
+        //
+        // 这个坑值得单独报错而不是混进通用失败：它的表现是"依赖明明装好了、
+        // 版本也对，就是解析不了"，而通用的「文件解析失败」会把人引向
+        // 检查 PDF 文件本身，排查方向完全错了。unpdf 的 package.json 里
+        // engines 字段是空的，所以安装时也不会有任何警告。
+        if (/Iterator is not defined/.test(msg)) {
+            return {
+                ok: false,
+                code: "missing_dep",
+                reason:
+                    `PDF 解析依赖与当前 Node 版本不兼容（${process.version} 缺少 Iterator Helpers）。` +
+                    `请降级到 unpdf@2 或将 Node 升到 22+`,
+            };
+        }
+        throw e;
+    }
 }
 
 async function extractDocx(absPath: string): Promise<ExtractResult> {

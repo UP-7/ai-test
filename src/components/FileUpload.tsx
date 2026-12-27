@@ -14,6 +14,17 @@ export interface UploadedFile {
     path: string;
     /** 前端预览用的临时 URL（仅图片） */
     previewUrl?: string;
+    /**
+     * 是否成功建立了知识库索引。
+     *
+     * 这两个字段后端一直在返回，但前端原先没接 —— 后果是**静默失败**：
+     * PDF 传上去显示成功，一提问却说"知识库里没有这份文档"，
+     * 用户完全无从判断是检索不准还是压根没索引上。
+     * 扫描件、缺解析依赖、文档过长都会走到这里。
+     */
+    indexed?: boolean;
+    /** 索引失败或部分成功的原因，直接展示给用户 */
+    note?: string;
 }
 
 interface FileUploadProps {
@@ -177,9 +188,20 @@ export function FileUpload({ files, onChange, disabled }: FileUploadProps) {
                                 <span className="truncate max-w-[120px] text-gray-700">
                                     {f.name}
                                 </span>
-                                <span className="text-gray-400">
-                                    {humanSize(f.size)}
-                                </span>
+                                {/* 索引失败时把原因顶替掉文件大小 —— 大小不重要，
+                                    "这份文档问不出内容"才是用户需要立刻知道的 */}
+                                {f.indexed === false && f.note ? (
+                                    <span
+                                        className="truncate max-w-[120px] text-amber-600"
+                                        title={f.note}
+                                    >
+                                        ⚠ {f.note}
+                                    </span>
+                                ) : (
+                                    <span className="text-gray-400">
+                                        {humanSize(f.size)}
+                                    </span>
+                                )}
                             </div>
 
                             {/* 删除按钮 */}
