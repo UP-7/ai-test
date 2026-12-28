@@ -9,6 +9,7 @@
     "lint": "eslint",
     "report": "tsx scripts/work-reporter/index.ts",
     "report:fresh": "tsx scripts/work-reporter/index.ts --fresh",
+    "context:lab": "tsx scripts/context-lab.ts",
     "rag:eval": "tsx scripts/rag-eval.ts",
     "rag:ab": "tsx scripts/rag-ab.ts",
     "rag:e2e": "tsx scripts/rag-e2e.ts",
