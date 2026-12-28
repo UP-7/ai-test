@@ -256,7 +256,61 @@ function ensureChunkTables(instance: Database.Database): void {
     `);
 }
 
+/**
+ * 上下文管理相关的两张表。
+ *
+ * context_summaries：历史摘要缓存。
+ *   没有缓存的话，每轮对话都要为"被挤出窗口的旧历史"重新调一次模型做摘要，
+ *   成本会随轮次线性叠加 —— 压缩本身变成了新的开销来源。
+ *   covered_count 记录"已摘要到第几条消息"，下一轮只对新增的那部分做增量摘要。
+ *
+ * usage_logs：每轮真实 token 消耗 + 压缩决策的留痕。
+ *   估算（estimateTokens）必须有真实值来校准，否则预算参数全是拍脑袋。
+ *   刻意不加外键：onFinish 是流结束后异步触发的，此时会话可能已被用户删除，
+ *   加了 FK 会让落库抛错并吞掉整条记录。用量数据独立于会话生命周期更合理。
+ */
+function ensureContextTables(instance: Database.Database): void {
+    instance.exec(`
+        CREATE TABLE IF NOT EXISTS context_summaries (
+            session_id    TEXT PRIMARY KEY CHECK(length(session_id) > 0),
+            covered_count INTEGER NOT NULL,
+            summary       TEXT    NOT NULL,
+            tokens        INTEGER NOT NULL,
+            updated_at    INTEGER NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS usage_logs (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id        TEXT    NOT NULL,
+            user_id           TEXT    NOT NULL,
+            model             TEXT    NOT NULL,
+            -- 真实用量（来自 provider）
+            input_tokens      INTEGER,
+            output_tokens     INTEGER,
+            total_tokens      INTEGER,
+            steps             INTEGER,
+            -- 压缩决策留痕（来自本地估算）
+            estimated_input   INTEGER NOT NULL,
+            level             TEXT    NOT NULL,
+            turns_kept        INTEGER NOT NULL,
+            turns_dropped     INTEGER NOT NULL,
+            folded_parts      INTEGER NOT NULL,
+            saved_tokens      INTEGER NOT NULL,
+            summary_tokens    INTEGER NOT NULL,
+            duration_ms       INTEGER,
+            created_at        INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_usage_logs_user_created
+            ON usage_logs(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_usage_logs_session
+            ON usage_logs(session_id, created_at);
+    `);
+}
+
 ensureChunkTables(db);
+ensureContextTables(db);
 
 /** 本机 SQLite 是否成功建起了 FTS5 索引表 */
 let _ftsAvailable: boolean | null = null;
@@ -444,6 +498,14 @@ export const messagesRepo = {
         );
     },
 
+    /** 统计某会话的消息条数（上下文层判断摘要缓存是否过期用） */
+    countBySession(sessionId: string): number {
+        const row = db
+            .prepare('SELECT COUNT(*) as n FROM messages WHERE session_id = ?')
+            .get(sessionId) as { n: number };
+        return row?.n ?? 0;
+    },
+
     replaceAll(sessionId: string, messages: UIMessage[]): void {
         const tx = db.transaction((msgs: UIMessage[]) => {
             db.prepare('DELETE FROM messages WHERE session_id = ?').run(sessionId);
@@ -464,5 +526,153 @@ export const messagesRepo = {
             }
         });
         tx(messages);
+    },
+};
+
+// ---------- 上下文摘要缓存 ----------
+
+export type DbContextSummary = {
+    session_id: string;
+    covered_count: number;
+    summary: string;
+    tokens: number;
+    updated_at: number;
+};
+
+export const contextSummaryRepo = {
+    get(sessionId: string): DbContextSummary | undefined {
+        return db
+            .prepare('SELECT * FROM context_summaries WHERE session_id = ?')
+            .get(sessionId) as DbContextSummary | undefined;
+    },
+
+    upsert(
+        sessionId: string,
+        coveredCount: number,
+        summary: string,
+        tokens: number
+    ): void {
+        db.prepare(
+            `INSERT INTO context_summaries (session_id, covered_count, summary, tokens, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(session_id) DO UPDATE SET
+                covered_count = excluded.covered_count,
+                summary       = excluded.summary,
+                tokens        = excluded.tokens,
+                updated_at    = excluded.updated_at`
+        ).run(sessionId, coveredCount, summary, tokens, Date.now());
+    },
+
+    remove(sessionId: string): void {
+        db.prepare('DELETE FROM context_summaries WHERE session_id = ?').run(sessionId);
+    },
+};
+
+// ---------- 用量日志 ----------
+
+export type UsageLogInput = {
+    sessionId: string;
+    userId: string;
+    model: string;
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    steps?: number;
+    estimatedInput: number;
+    level: string;
+    turnsKept: number;
+    turnsDropped: number;
+    foldedParts: number;
+    savedTokens: number;
+    summaryTokens: number;
+    durationMs?: number;
+};
+
+export const usageRepo = {
+    log(input: UsageLogInput): void {
+        db.prepare(
+            `INSERT INTO usage_logs (
+                session_id, user_id, model,
+                input_tokens, output_tokens, total_tokens, steps,
+                estimated_input, level, turns_kept, turns_dropped,
+                folded_parts, saved_tokens, summary_tokens, duration_ms, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+            input.sessionId,
+            input.userId,
+            input.model,
+            input.inputTokens ?? null,
+            input.outputTokens ?? null,
+            input.totalTokens ?? null,
+            input.steps ?? null,
+            input.estimatedInput,
+            input.level,
+            input.turnsKept,
+            input.turnsDropped,
+            input.foldedParts,
+            input.savedTokens,
+            input.summaryTokens,
+            input.durationMs ?? null,
+            Date.now()
+        );
+    },
+
+    /**
+     * 估算准确度校准：对比本地 estimateTokens 与 provider 返回的真实 input_tokens。
+     * ratio > 1 说明估算偏保守（实际更少），< 1 说明估算偏乐观（有爆窗风险）。
+     */
+    calibration(userId: string, limit = 200): {
+        samples: number;
+        avgEstimated: number;
+        avgActual: number;
+        ratio: number;
+    } {
+        const row = db
+            .prepare(
+                `SELECT COUNT(*) as samples,
+                        AVG(estimated_input) as avgEstimated,
+                        AVG(input_tokens)    as avgActual
+                 FROM (
+                    SELECT estimated_input, input_tokens FROM usage_logs
+                    WHERE user_id = ? AND input_tokens IS NOT NULL
+                    ORDER BY created_at DESC LIMIT ?
+                 )`
+            )
+            .get(userId, limit) as {
+                samples: number;
+                avgEstimated: number | null;
+                avgActual: number | null;
+            };
+
+        const avgEstimated = row?.avgEstimated ?? 0;
+        const avgActual = row?.avgActual ?? 0;
+
+        return {
+            samples: row?.samples ?? 0,
+            avgEstimated: Math.round(avgEstimated),
+            avgActual: Math.round(avgActual),
+            ratio: avgActual > 0 ? Number((avgEstimated / avgActual).toFixed(3)) : 0,
+        };
+    },
+
+    /** 某会话的累计消耗，用于前端展示"这个会话花了多少" */
+    sessionTotals(sessionId: string): {
+        turns: number;
+        inputTokens: number;
+        outputTokens: number;
+    } {
+        const row = db
+            .prepare(
+                `SELECT COUNT(*) as turns,
+                        COALESCE(SUM(input_tokens), 0)  as inputTokens,
+                        COALESCE(SUM(output_tokens), 0) as outputTokens
+                 FROM usage_logs WHERE session_id = ?`
+            )
+            .get(sessionId) as {
+                turns: number;
+                inputTokens: number;
+                outputTokens: number;
+            };
+        return row ?? { turns: 0, inputTokens: 0, outputTokens: 0 };
     },
 };

@@ -29,6 +29,14 @@ import {
 import { chunksRepo } from "@/lib/rag/repo";
 import { createKnowledgeTools, type KnowledgeToolContext } from "@/lib/tools/knowledge";
 import { toHistoryTurns } from "@/lib/rag/rewrite";
+import { usageRepo } from "@/lib/db";
+import {
+    buildManagedContext,
+    minimalContext,
+    MAX_STEPS,
+    type ContextStats,
+} from "@/lib/context";
+import { withOverflowRetry } from "@/lib/context/overflow";
 
 // ========== LLM 配置 ==========
 
@@ -177,6 +185,77 @@ function buildHistoryAttachmentList(attachments: Attachment[]): string {
     );
 }
 
+// ========== 用量与上下文指标落库 ==========
+
+/**
+ * 结构化而非 `ReturnType<typeof streamText>`：后者带一长串工具泛型，
+ * 这里只需要 usage 和 steps 两个 promise。
+ */
+type UsageSource = {
+    usage: PromiseLike<{
+        inputTokens?: number;
+        outputTokens?: number;
+        totalTokens?: number;
+    }>;
+    steps: PromiseLike<unknown[]>;
+};
+
+/**
+ * 记录真实 token 消耗 + 本轮的压缩决策。
+ *
+ * 这两组数要放在同一行里才有意义：
+ * estimated_input 是本地估算、input_tokens 是 provider 实测，
+ * 两者的比值就是估算器的偏差 —— 预算里的 SAFETY_RATIO 该调成多少，
+ * 靠的是这张表而不是拍脑袋（见 usageRepo.calibration）。
+ */
+async function recordUsage(params: {
+    sessionId: string;
+    userId: string;
+    stats: ContextStats;
+    result: UsageSource;
+    overflowRetried: boolean;
+    startedAt: number;
+}): Promise<void> {
+    const { sessionId, userId, stats, result, overflowRetried, startedAt } = params;
+
+    try {
+        const [usage, steps] = await Promise.all([result.usage, result.steps]);
+
+        usageRepo.log({
+            sessionId,
+            userId,
+            model: MODEL,
+            inputTokens: usage?.inputTokens,
+            outputTokens: usage?.outputTokens,
+            totalTokens: usage?.totalTokens,
+            steps: steps?.length,
+            estimatedInput: stats.estimatedInput,
+            // 溢出重试说明预检放行了但实际超了，单独标记便于回头收紧余量
+            level: overflowRetried ? `${stats.level}+retry` : stats.level,
+            turnsKept: stats.turnsKept,
+            turnsDropped: stats.turnsDropped,
+            foldedParts: stats.foldedParts,
+            savedTokens: stats.savedTokens,
+            summaryTokens: stats.summaryTokens,
+            durationMs: Date.now() - startedAt,
+        });
+
+        const actual = usage?.inputTokens;
+        if (actual && actual > 0) {
+            const drift = (stats.estimatedInput / actual).toFixed(2);
+            console.log(
+                `[usage] in=${actual} out=${usage?.outputTokens ?? '-'} ` +
+                    `steps=${steps?.length ?? '-'} | est/actual=${drift} | ` +
+                    `level=${stats.level}${overflowRetried ? '+retry' : ''} | ` +
+                    `${Date.now() - startedAt}ms`
+            );
+        }
+    } catch (err) {
+        // 用量统计永远不该影响对话本身
+        console.error('[usage] 记录失败（忽略）:', err);
+    }
+}
+
 // ========== API Route ==========
 
 export const POST = async (req: Request) => {
@@ -291,9 +370,7 @@ export const POST = async (req: Request) => {
         const memory = memoryContext(user.id);
         const attachmentList = buildHistoryAttachmentList(historyAttachments);
 
-        const result = streamText({
-            model: deepseek.chat(MODEL),
-            system: `你是一个 AI 助手，帮助用户完成开发任务。
+        const baseSystem = `你是一个 AI 助手，帮助用户完成开发任务。
 
 你有以下工具：
 【信息查询】
@@ -344,14 +421,61 @@ export const POST = async (req: Request) => {
 
 【规则】：
 - 禁止编造数据
-- 用户表达偏好时，主动用 remember 工具记住${memory}${attachmentList}`,
-            messages: modelMessages,
-            tools,
-            stopWhen: stepCountIs(8),
+- 用户表达偏好时，主动用 remember 工具记住${memory}${attachmentList}`;
+
+        // ---------- 上下文管理 ----------
+        // 在这里才做压缩，而不是更早：附件注入、记忆、附件清单都已经落进
+        // system / messages 了，此刻看到的才是真正会发出去的那份上下文。
+        const managed = await buildManagedContext({
+            sessionId,
+            modelMessages,
+            systemPrompt: baseSystem,
+        });
+
+        const system = baseSystem + managed.systemSuffix;
+        const startedAt = Date.now();
+
+        /**
+         * 发起一次模型调用。
+         * level=minimal 时用压到最小的上下文 —— 只在 provider 实际判定超长
+         * （即本地估算偏乐观）时才会被 withOverflowRetry 懒调用。
+         */
+        const callModel = (level: 'managed' | 'minimal') =>
+            streamText({
+                model: deepseek.chat(MODEL),
+                system,
+                messages:
+                    level === 'managed'
+                        ? managed.messages
+                        : minimalContext(managed.messages),
+                tools,
+                stopWhen: stepCountIs(MAX_STEPS),
+            });
+
+        const result = callModel('managed');
+
+        /** 溢出重试会换掉真正产出结果的那条流，用量要按最终生效的那条记 */
+        let effective = result;
+        let overflowRetried = false;
+
+        const modelStream = withOverflowRetry({
+            primary: result.stream,
+            createFallback: () => {
+                const retry = callModel('minimal');
+                effective = retry;
+                // 降级流同样要在断连后继续跑完，否则 onFinish 不触发、消息不落库
+                retry.consumeStream({
+                    onError: (err) => console.error('consumeStream error (retry):', err),
+                });
+                return retry.stream;
+            },
+            onRetry: () => {
+                overflowRetried = true;
+            },
         });
 
         const uiStream = toUIMessageStream({
-            stream: result.stream,
+            stream: modelStream,
             originalMessages: allMessages,
             tools,
             // 显式给 assistant 消息生成 id，避免 responseMessage.id 为空
@@ -365,6 +489,16 @@ export const POST = async (req: Request) => {
                     messagesRepo.upsert(sessionId, responseMessage as UIMessage);
                 }
                 sessionsRepo.touch(sessionId);
+
+                // 用量落库：异步进行，不阻塞流结束，失败也不影响对话
+                void recordUsage({
+                    sessionId,
+                    userId: user.id,
+                    stats: managed.stats,
+                    result: effective,
+                    overflowRetried,
+                    startedAt,
+                });
             },
         });
 
