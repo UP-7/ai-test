@@ -28,10 +28,11 @@ import {
     trimToBudget,
     emergencyCompact,
     totalTokens,
+    uiTurnAnchorIds,
     type Turn,
 } from './compact';
 import { estimateTokens, estimateMessagesTokens } from './tokens';
-import { buildHistorySummary } from './summarize';
+import { buildHistorySummary, type DroppedHistory } from './summarize';
 import {
     allocateBudget,
     KEEP_FULL_TOOL_TURNS,
@@ -58,8 +59,10 @@ export async function buildManagedContext(params: {
     sessionId: string;
     modelMessages: ModelMessage[];
     systemPrompt: string;
+    /** 与 modelMessages 同源的 UIMessage 列表，仅用于取摘要锚点的消息 id */
+    uiMessages: Array<{ role: string; id?: string }>;
 }): Promise<ManagedContext> {
-    const { sessionId, modelMessages, systemPrompt } = params;
+    const { sessionId, modelMessages, systemPrompt, uiMessages } = params;
 
     const systemTokens = estimateTokens(systemPrompt);
     const budget = allocateBudget(systemTokens);
@@ -67,6 +70,26 @@ export async function buildManagedContext(params: {
     let turns: Turn[] = groupIntoTurns(modelMessages);
     const originalTokens = totalTokens(turns);
     const turnsTotal = turns.length;
+
+    // 锚点与轮次按下标一一对应，前提是两边轮数相同（convertToModelMessages
+    // 不改变 role 序列，所以正常情况必然相等）。不等就说明这个假设被破坏了，
+    // 此时退化为"不锚定"（每轮重建摘要），而不是冒错配的风险。
+    const anchorIds = uiTurnAnchorIds(uiMessages);
+    const anchorsUsable = anchorIds.length === turnsTotal;
+    if (!anchorsUsable && turnsTotal > 0) {
+        console.warn(
+            `[context] 锚点与轮次数量不一致（ui=${anchorIds.length} model=${turnsTotal}），` +
+                '本轮摘要退化为整段重建'
+        );
+    }
+
+    /** 把被丢弃的轮次连同其锚点打包给摘要层 */
+    const toDropped = (droppedTurns: Turn[]): DroppedHistory => ({
+        messagesByTurn: droppedTurns.map((t) => t.messages),
+        anchorIds: anchorsUsable ? anchorIds.slice(0, droppedTurns.length) : [],
+    });
+
+    const NOTHING_DROPPED: DroppedHistory = { messagesByTurn: [], anchorIds: [] };
 
     const stats: ContextStats = {
         level: 'none',
@@ -82,6 +105,7 @@ export async function buildManagedContext(params: {
         foldedParts: 0,
         savedTokens: 0,
         summaryRegenerated: false,
+        summaryRebuilt: false,
     };
 
     // ---------- L0：预算够用 ----------
@@ -89,7 +113,7 @@ export async function buildManagedContext(params: {
     // 否则摘要会随预算松紧忽隐忽现，模型对早期内容的记忆出现跳变 ——
     // 用户会看到"刚才还记得、现在又不记得了"这种最难排查的现象。
     if (originalTokens <= budget.history) {
-        const summary = await buildHistorySummary(sessionId, []);
+        const summary = await buildHistorySummary(sessionId, NOTHING_DROPPED);
         stats.summaryTokens = summary.tokens;
         stats.estimatedInput = systemTokens + originalTokens + summary.tokens;
         return { messages: modelMessages, systemSuffix: summary.text, stats };
@@ -105,7 +129,7 @@ export async function buildManagedContext(params: {
     let current = totalTokens(turns);
 
     if (current <= budget.history) {
-        const summary = await buildHistorySummary(sessionId, []);
+        const summary = await buildHistorySummary(sessionId, NOTHING_DROPPED);
         stats.summaryTokens = summary.tokens;
         stats.finalTokens = current;
         stats.estimatedInput = systemTokens + current + summary.tokens;
@@ -120,9 +144,10 @@ export async function buildManagedContext(params: {
     stats.turnsKept = kept.length;
     stats.turnsDropped = dropped.length;
 
-    const summary = await buildHistorySummary(sessionId, flattenTurns(dropped));
+    const summary = await buildHistorySummary(sessionId, toDropped(dropped));
     stats.summaryTokens = summary.tokens;
     stats.summaryRegenerated = summary.regenerated;
+    stats.summaryRebuilt = summary.rebuilt;
 
     current = totalTokens(turns);
 
@@ -150,7 +175,13 @@ function logStats(stats: ContextStats): void {
             `(budget ${stats.historyBudget}) | ` +
             `turns ${stats.turnsKept}/${stats.turnsTotal} (dropped ${stats.turnsDropped}) | ` +
             `folded ${stats.foldedParts} parts saved ${stats.savedTokens} tok | ` +
-            `summary ${stats.summaryTokens} tok${stats.summaryRegenerated ? ' (new)' : ' (cached)'} | ` +
+            `summary ${stats.summaryTokens} tok${
+                stats.summaryRegenerated
+                    ? stats.summaryRebuilt
+                        ? ' (rebuilt)'
+                        : ' (incremental)'
+                    : ' (cached)'
+            } | ` +
             `est.input ${stats.estimatedInput}`
     );
 }

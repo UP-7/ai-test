@@ -73,6 +73,35 @@ export function flattenTurns(turns: Turn[]): ModelMessage[] {
     return turns.flatMap((t) => t.messages);
 }
 
+/**
+ * 按**同一套切分规则**计算每一轮的锚点消息 id（取该轮最后一条消息的 id）。
+ *
+ * 为什么需要它：摘要缓存要用消息 id 做锚点，但 ModelMessage 没有 id ——
+ * id 只存在于 UIMessage 上。好在 convertToModelMessages 不改变 role 序列，
+ * 而切分只看 user 的位置，所以「UIMessage 轮数」与「ModelMessage 轮数」一致，
+ * 可以按下标一一对应。
+ *
+ * 调用方必须校验长度相等（见 index.ts），不等时说明这个假设被破坏了，
+ * 应退化为"不锚定"而不是错误对应 —— 错配比没有缓存糟糕得多。
+ */
+export function uiTurnAnchorIds(messages: Array<{ role: string; id?: string }>): string[] {
+    const anchors: string[] = [];
+    let last: string | null = null;
+    let started = false;
+
+    for (const m of messages) {
+        if (m.role === 'user' && started) {
+            anchors.push(last ?? '');
+            last = null;
+        }
+        started = true;
+        last = m.id ?? last;
+    }
+
+    if (started) anchors.push(last ?? '');
+    return anchors;
+}
+
 export function totalTokens(turns: Turn[]): number {
     let sum = 0;
     for (const t of turns) sum += t.tokens;

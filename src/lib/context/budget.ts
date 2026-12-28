@@ -112,4 +112,6 @@ export interface ContextStats {
     savedTokens: number;
     /** 摘要是否真的调了模型（用于区分缓存命中） */
     summaryRegenerated: boolean;
+    /** 摘要锚点失效、整段重建（历史被重写过的信号） */
+    summaryRebuilt: boolean;
 }

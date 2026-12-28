@@ -8,6 +8,7 @@ import { DefaultChatTransport } from 'ai';
 import { SessionSidebar } from '@/components/SessionSidebar';
 import { MarkdownRenderer } from '@/components/MarkdownRenderer';
 import { FileUpload, type UploadedFile } from '@/components/FileUpload';
+import { ContextMeter } from '@/components/ContextMeter';
 import { useSessions } from '@/hooks/useSessions';
 
 const TOOL_NAME_MAP: Record<string, string> = {
@@ -237,6 +238,7 @@ export default function HomePage() {
                                     ? `共 ${messages.length} 条消息`
                                     : '随时为您解答问题'}
                             </p>
+                            <ContextMeter messages={messages} />
                         </div>
                         {username && (
                             <div className='flex items-center gap-2 shrink-0'>

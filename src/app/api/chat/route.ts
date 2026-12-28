@@ -37,6 +37,7 @@ import {
     type ContextStats,
 } from "@/lib/context";
 import { withOverflowRetry } from "@/lib/context/overflow";
+import type { ContextMessageMetadata } from "@/lib/context/meta";
 
 // ========== LLM 配置 ==========
 
@@ -230,8 +231,13 @@ async function recordUsage(params: {
             totalTokens: usage?.totalTokens,
             steps: steps?.length,
             estimatedInput: stats.estimatedInput,
-            // 溢出重试说明预检放行了但实际超了，单独标记便于回头收紧余量
-            level: overflowRetried ? `${stats.level}+retry` : stats.level,
+            // level 上附加两种异常信号，便于回头在 SQL 里直接筛：
+            // +retry   预检放行了但实际超长 → 该收紧 SAFETY_RATIO
+            // +rebuilt 摘要锚点失效（历史被重写过）→ 排查是否有非预期的历史改写
+            level:
+                stats.level +
+                (overflowRetried ? '+retry' : '') +
+                (stats.summaryRebuilt ? '+rebuilt' : ''),
             turnsKept: stats.turnsKept,
             turnsDropped: stats.turnsDropped,
             foldedParts: stats.foldedParts,
@@ -430,6 +436,9 @@ export const POST = async (req: Request) => {
             sessionId,
             modelMessages,
             systemPrompt: baseSystem,
+            // 摘要缓存用消息 id 做锚点，而 ModelMessage 没有 id，所以把同源的
+            // UIMessage 一并传进去取 id（两者轮数一致，按下标对应）
+            uiMessages: allMessages,
         });
 
         const system = baseSystem + managed.systemSuffix;
@@ -474,10 +483,41 @@ export const POST = async (req: Request) => {
             },
         });
 
+        /**
+         * 下发给前端的上下文用量（界面顶部的 ContextMeter 用）。
+         * 只在 start / finish 两个节点返回：这两种 part 的 metadata 会被合并进
+         * 消息本身，其它 part 返回值会额外产生 message-metadata 帧，纯属浪费带宽。
+         *
+         * 注：overflowRetried 在 start 时还不可能为 true（重试发生在首帧之后），
+         * 所以它只会在 finish 那次被带上 —— 这正是我们想要的时序。
+         */
+        const messageMetadata = ({ part }: { part: { type: string } }) => {
+            if (part.type !== 'start' && part.type !== 'finish') return undefined;
+
+            const s = managed.stats;
+            const meta: ContextMessageMetadata = {
+                context: {
+                    level: s.level,
+                    usedTokens: s.finalTokens,
+                    budgetTokens: s.historyBudget,
+                    originalTokens: s.originalTokens,
+                    summaryTokens: s.summaryTokens,
+                    turnsTotal: s.turnsTotal,
+                    turnsKept: s.turnsKept,
+                    turnsDropped: s.turnsDropped,
+                    foldedParts: s.foldedParts,
+                    savedTokens: s.savedTokens,
+                    ...(overflowRetried ? { overflowRetried: true } : {}),
+                },
+            };
+            return meta;
+        };
+
         const uiStream = toUIMessageStream({
             stream: modelStream,
             originalMessages: allMessages,
             tools,
+            messageMetadata,
             // 显式给 assistant 消息生成 id，避免 responseMessage.id 为空
             // 导致所有 assistant 行都用 id="" 主键覆盖同一行。
             generateMessageId: () =>

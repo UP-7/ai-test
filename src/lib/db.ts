@@ -262,7 +262,13 @@ function ensureChunkTables(instance: Database.Database): void {
  * context_summaries：历史摘要缓存。
  *   没有缓存的话，每轮对话都要为"被挤出窗口的旧历史"重新调一次模型做摘要，
  *   成本会随轮次线性叠加 —— 压缩本身变成了新的开销来源。
- *   covered_count 记录"已摘要到第几条消息"，下一轮只对新增的那部分做增量摘要。
+ *
+ *   covered_message_id 记录"已摘要到哪一条消息"，下一轮只对它之后新增的部分做增量。
+ *   ⚠️ 这里刻意用**消息 id** 而不是"已摘要的条数"做锚点：
+ *   条数只在"历史是只追加的"前提下才能唯一定位进度。一旦 messagesRepo.replaceAll
+ *   重写了历史、或用户删掉了早期某几条，"第 8 条"指向的就不再是同一批消息，
+ *   摘要会和实际历史错位 —— 表现为模型保留着一些已经被删掉的"记忆"，极难排查。
+ *   用 id 做锚点后，锚点找不到即判定缓存失效并整体重建，对历史重写天然免疫。
  *
  * usage_logs：每轮真实 token 消耗 + 压缩决策的留痕。
  *   估算（estimateTokens）必须有真实值来校准，否则预算参数全是拍脑袋。
@@ -270,13 +276,26 @@ function ensureChunkTables(instance: Database.Database): void {
  *   加了 FK 会让落库抛错并吞掉整条记录。用量数据独立于会话生命周期更合理。
  */
 function ensureContextTables(instance: Database.Database): void {
+    // 迁移：旧版用 covered_count（条数）做锚点，改为 covered_message_id（消息 id）。
+    // 这是一张**纯缓存表**，丢了最多多花一次摘要调用，所以直接 DROP 重建，
+    // 不做数据搬迁 —— 旧的 count 值在新语义下本来也无法安全转换成 id。
+    const summaryCols = instance
+        .prepare(`PRAGMA table_info(context_summaries)`)
+        .all() as { name: string }[];
+    if (
+        summaryCols.length > 0 &&
+        !summaryCols.some((c) => c.name === 'covered_message_id')
+    ) {
+        instance.exec(`DROP TABLE context_summaries;`);
+    }
+
     instance.exec(`
         CREATE TABLE IF NOT EXISTS context_summaries (
-            session_id    TEXT PRIMARY KEY CHECK(length(session_id) > 0),
-            covered_count INTEGER NOT NULL,
-            summary       TEXT    NOT NULL,
-            tokens        INTEGER NOT NULL,
-            updated_at    INTEGER NOT NULL,
+            session_id         TEXT PRIMARY KEY CHECK(length(session_id) > 0),
+            covered_message_id TEXT    NOT NULL,
+            summary            TEXT    NOT NULL,
+            tokens             INTEGER NOT NULL,
+            updated_at         INTEGER NOT NULL,
             FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
         );
 
@@ -533,7 +552,8 @@ export const messagesRepo = {
 
 export type DbContextSummary = {
     session_id: string;
-    covered_count: number;
+    /** 摘要已覆盖到的最后一条消息 id（锚点，见 ensureContextTables 的说明） */
+    covered_message_id: string;
     summary: string;
     tokens: number;
     updated_at: number;
@@ -548,19 +568,19 @@ export const contextSummaryRepo = {
 
     upsert(
         sessionId: string,
-        coveredCount: number,
+        coveredMessageId: string,
         summary: string,
         tokens: number
     ): void {
         db.prepare(
-            `INSERT INTO context_summaries (session_id, covered_count, summary, tokens, updated_at)
+            `INSERT INTO context_summaries (session_id, covered_message_id, summary, tokens, updated_at)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(session_id) DO UPDATE SET
-                covered_count = excluded.covered_count,
-                summary       = excluded.summary,
-                tokens        = excluded.tokens,
-                updated_at    = excluded.updated_at`
-        ).run(sessionId, coveredCount, summary, tokens, Date.now());
+                covered_message_id = excluded.covered_message_id,
+                summary            = excluded.summary,
+                tokens             = excluded.tokens,
+                updated_at         = excluded.updated_at`
+        ).run(sessionId, coveredMessageId, summary, tokens, Date.now());
     },
 
     remove(sessionId: string): void {

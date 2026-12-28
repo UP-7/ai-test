@@ -18,6 +18,7 @@ import {
     trimToBudget,
     emergencyCompact,
     totalTokens,
+    uiTurnAnchorIds,
 } from '../src/lib/context/compact';
 import { allocateBudget } from '../src/lib/context/budget';
 import { isContextOverflowError } from '../src/lib/context/overflow';
@@ -277,6 +278,63 @@ console.log('\n[6] 溢出错误识别');
     check('普通错误不误判', !isContextOverflowError(new Error('fetch failed')));
     check('限流错误不误判', !isContextOverflowError({ code: 'rate_limit_exceeded' }));
     check('空值不误判', !isContextOverflowError(null) && !isContextOverflowError(undefined));
+}
+
+// ========== 7. 摘要锚点（covered_message_id） ==========
+
+console.log('\n[7] 摘要锚点');
+{
+    // UIMessage 侧：一轮 = user + assistant（带 tool part 的 assistant 仍是一条 UIMessage）
+    const ui = [
+        { role: 'user', id: 'u1' },
+        { role: 'assistant', id: 'a1' },
+        { role: 'user', id: 'u2' },
+        { role: 'assistant', id: 'a2' },
+        { role: 'user', id: 'u3' },
+        { role: 'assistant', id: 'a3' },
+    ];
+    const anchors = uiTurnAnchorIds(ui);
+
+    check('每轮产出一个锚点', anchors.length === 3, `[${anchors.join(', ')}]`);
+    check('锚点取该轮最后一条消息 id', anchors[0] === 'a1' && anchors[2] === 'a3');
+
+    // 与 ModelMessage 侧轮数必须一致 —— 这是按下标对应的前提
+    const conv = buildConversation(3);
+    check(
+        '与 ModelMessage 轮数一致（下标对应的前提）',
+        anchors.length === groupIntoTurns(conv).length,
+        `ui=${anchors.length} model=${groupIntoTurns(conv).length}`
+    );
+
+    // 增量定位：上次覆盖到 a1，这次丢了 2 轮 → 只需压缩第 2 轮
+    check('能按锚点定位增量起点', anchors.indexOf('a1') === 0);
+    check(
+        '锚点失效时返回 -1（触发整段重建）',
+        anchors.indexOf('deleted-id') === -1,
+        '历史被重写/删除的免疫机制'
+    );
+
+    // 边界：末轮只有 user（用户刚发出、assistant 还没回）
+    const pending = uiTurnAnchorIds([
+        { role: 'user', id: 'u1' },
+        { role: 'assistant', id: 'a1' },
+        { role: 'user', id: 'u2' },
+    ]);
+    check('末轮仅 user 时锚点为该 user', pending.length === 2 && pending[1] === 'u2');
+
+    check('空输入返回空数组', uiTurnAnchorIds([]).length === 0);
+
+    // 缺 id 时降级为空串：空串匹配不上任何真实 id → 下轮必然重建，不会错配
+    const missing = uiTurnAnchorIds([{ role: 'user' }, { role: 'assistant' }]);
+    check('缺 id 时降级为空串而非崩溃', missing.length === 1 && missing[0] === '');
+
+    // 模拟 summarize 里的 anchored 判定：含空串必须整体判为不可用，
+    // 否则两个"缺 id"的轮次会因 '' === '' 命中一次错误的缓存复用
+    const isAnchored = (ids: string[], turnCount: number) =>
+        ids.length === turnCount && ids.every((id) => id.length > 0);
+    check('全部有 id → 锚点可用', isAnchored(['a1', 'a2'], 2));
+    check('含空串 → 锚点整体不可用', !isAnchored(['a1', ''], 2));
+    check('数量不符 → 锚点不可用', !isAnchored(['a1'], 2));
 }
 
 // ========== 汇总 ==========
