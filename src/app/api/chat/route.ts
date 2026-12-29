@@ -37,6 +37,9 @@ import {
     type ContextStats,
 } from "@/lib/context";
 import { withOverflowRetry } from "@/lib/context/overflow";
+import { newTraceId, enterTrace } from "@/lib/usage/trace";
+import { trackUsage } from "@/lib/usage/track";
+import { estimateCost } from "@/lib/usage/pricing";
 import type { ContextMessageMetadata } from "@/lib/context/meta";
 
 // ========== LLM 配置 ==========
@@ -212,47 +215,71 @@ type UsageSource = {
 async function recordUsage(params: {
     sessionId: string;
     userId: string;
+    traceId: string;
     stats: ContextStats;
     result: UsageSource;
     overflowRetried: boolean;
     startedAt: number;
 }): Promise<void> {
-    const { sessionId, userId, stats, result, overflowRetried, startedAt } = params;
+    const { sessionId, userId, traceId, stats, result, overflowRetried, startedAt } =
+        params;
 
     try {
         const [usage, steps] = await Promise.all([result.usage, result.steps]);
 
-        usageRepo.log({
+        // 走 trackUsage 而不是直接 usageRepo.log：让所有记账路径收敛到同一个
+        // 入口，辅助调用和主调用的字段处理才不会各写各的、慢慢长出差异。
+        trackUsage({
             sessionId,
             userId,
+            traceId,
             model: MODEL,
-            inputTokens: usage?.inputTokens,
-            outputTokens: usage?.outputTokens,
-            totalTokens: usage?.totalTokens,
-            steps: steps?.length,
-            estimatedInput: stats.estimatedInput,
-            // level 上附加两种异常信号，便于回头在 SQL 里直接筛：
-            // +retry   预检放行了但实际超长 → 该收紧 SAFETY_RATIO
-            // +rebuilt 摘要锚点失效（历史被重写过）→ 排查是否有非预期的历史改写
-            level:
-                stats.level +
-                (overflowRetried ? '+retry' : '') +
-                (stats.summaryRebuilt ? '+rebuilt' : ''),
-            turnsKept: stats.turnsKept,
-            turnsDropped: stats.turnsDropped,
-            foldedParts: stats.foldedParts,
-            savedTokens: stats.savedTokens,
-            summaryTokens: stats.summaryTokens,
+            kind: 'chat',
+            usage: {
+                inputTokens: usage?.inputTokens,
+                outputTokens: usage?.outputTokens,
+                totalTokens: usage?.totalTokens,
+                steps: steps?.length,
+            },
+            compaction: {
+                estimatedInput: stats.estimatedInput,
+                // level 上附加两种异常信号，便于回头在 SQL 里直接筛：
+                // +retry   预检放行了但实际超长 → 该收紧 SAFETY_RATIO
+                // +rebuilt 摘要锚点失效（历史被重写过）→ 排查是否有非预期的历史改写
+                level:
+                    stats.level +
+                    (overflowRetried ? '+retry' : '') +
+                    (stats.summaryRebuilt ? '+rebuilt' : ''),
+                turnsKept: stats.turnsKept,
+                turnsDropped: stats.turnsDropped,
+                foldedParts: stats.foldedParts,
+                savedTokens: stats.savedTokens,
+                summaryTokens: stats.summaryTokens,
+            },
             durationMs: Date.now() - startedAt,
         });
 
         const actual = usage?.inputTokens;
         if (actual && actual > 0) {
             const drift = (stats.estimatedInput / actual).toFixed(2);
+
+            // 主调用之外的开销在这里才第一次变得可见。
+            // trace 总额 > 主调用用量，差值就是摘要 / 改写 / 子 agent / embedding
+            // 合计花掉的 —— 这个差值以前是完全看不到的。
+            const trace = usageRepo.traceTotals(traceId);
+            const cost = estimateCost({
+                model: MODEL,
+                inputTokens: trace.inputTokens,
+                outputTokens: trace.outputTokens,
+            });
+
             console.log(
                 `[usage] in=${actual} out=${usage?.outputTokens ?? '-'} ` +
                     `steps=${steps?.length ?? '-'} | est/actual=${drift} | ` +
                     `level=${stats.level}${overflowRetried ? '+retry' : ''} | ` +
+                    `trace calls=${trace.calls} tok=${trace.inputTokens}/${trace.outputTokens}` +
+                    `${trace.failed > 0 ? ` failed=${trace.failed}` : ''}` +
+                    `${cost !== null ? ` ≈¥${cost}` : ''} | ` +
                     `${Date.now() - startedAt}ms`
             );
         }
@@ -286,6 +313,12 @@ export const POST = async (req: Request) => {
         if (!session) {
             return new Response("Session not found", { status: 404 });
         }
+
+        // 绑定 trace：这之后本请求内发生的每一次模型调用（摘要、查询改写、
+        // 子 agent、embedding）都会自动带上同一个 traceId，无需逐层传参。
+        // 放在归属校验之后，是为了不给被拒绝的请求分配 trace。
+        const traceId = newTraceId();
+        enterTrace({ traceId, userId: user.id, sessionId });
 
         // 读历史 + 追加新消息
         const history = messagesRepo.listBySession(sessionId);
@@ -543,10 +576,13 @@ ${nowLine}
                 }
                 sessionsRepo.touch(sessionId);
 
-                // 用量落库：异步进行，不阻塞流结束，失败也不影响对话
+                // 用量落库：异步进行，不阻塞流结束，失败也不影响对话。
+                // traceId 显式传入而非从 AsyncLocalStorage 读 —— onFinish 在
+                // 响应返回之后才触发，那时已经脱离了请求的异步上下文。
                 void recordUsage({
                     sessionId,
                     userId: user.id,
+                    traceId,
                     stats: managed.stats,
                     result: effective,
                     overflowRetried,

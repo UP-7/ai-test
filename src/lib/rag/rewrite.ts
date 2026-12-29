@@ -15,8 +15,8 @@
  * 成本控制：改写走一次小模型调用，限制输出 token、8 秒超时、失败就用原问题。
  * 宁可不改写，也不能让用户多等。
  */
-import { generateText } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
+import { trackedGenerateText } from "@/lib/usage/track";
 
 // ========== 配置 ==========
 
@@ -176,18 +176,24 @@ export async function rewriteQuery(
     }
 
     try {
-        const { text } = await generateText({
-            // 必须是 .chat(...)：直接 client(id) 会走 OpenAI 的 Responses API，
-            // 而 DeepSeek 只实现了 Chat Completions。项目里其余 5 处调用都用的
-            // .chat()，这里漏了 —— 后果是改写每次都失败后静默降级，
-            // 功能等于从未生效过，而且因为降级太干净完全没暴露。
-            model: getClient().chat(REWRITE_MODEL),
-            system: SYSTEM_PROMPT,
-            prompt: buildUserPrompt(original, history),
-            temperature: 0,
-            maxOutputTokens: 200,
-            abortSignal: AbortSignal.timeout(TIMEOUT_MS),
-        });
+        // 记账的另一个收益在这里特别明显：这个调用点曾经因为漏了 .chat()
+        // 而**每次都失败并静默降级**，功能等于从未生效。有了 ok=0 的落库，
+        // 这类"降级太干净以至于无人察觉"的故障能在报表里直接看见失败率。
+        const { text } = await trackedGenerateText(
+            { kind: 'rewrite', model: REWRITE_MODEL },
+            {
+                // 必须是 .chat(...)：直接 client(id) 会走 OpenAI 的 Responses API，
+                // 而 DeepSeek 只实现了 Chat Completions。项目里其余 5 处调用都用的
+                // .chat()，这里漏了 —— 后果是改写每次都失败后静默降级，
+                // 功能等于从未生效过，而且因为降级太干净完全没暴露。
+                model: getClient().chat(REWRITE_MODEL),
+                system: SYSTEM_PROMPT,
+                prompt: buildUserPrompt(original, history),
+                temperature: 0,
+                maxOutputTokens: 200,
+                abortSignal: AbortSignal.timeout(TIMEOUT_MS),
+            }
+        );
 
         const queries = parseQueries(text);
         if (queries.length === 0) return fallback;

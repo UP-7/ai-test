@@ -20,6 +20,7 @@
  *   EMBEDDING_MODEL      例如 BAAI/bge-m3
  *   EMBEDDING_DISABLED   设为 1 可强制关闭向量检索
  */
+import { trackEmbedding } from "@/lib/usage/track";
 
 // ========== 常量 ==========
 
@@ -91,8 +92,13 @@ export function blobToVec(buf: Buffer): Float32Array {
 
 type EmbeddingApiResponse = {
     data?: Array<{ embedding?: number[]; index?: number }>;
+    /** OpenAI 兼容接口会回传真实消耗，有就用它，没有再退回字符数估算 */
+    usage?: { prompt_tokens?: number; total_tokens?: number };
     error?: { message?: string };
 };
+
+/** 本批次真实 token 数。provider 不返回 usage 时由调用方估算 */
+let lastBatchTokens: number | null = null;
 
 async function postEmbeddings(
     baseUrl: string,
@@ -121,6 +127,8 @@ async function postEmbeddings(
 
         const json = (await res.json()) as EmbeddingApiResponse;
         if (json.error) throw new Error(json.error.message ?? "embedding API error");
+
+        lastBatchTokens = json.usage?.prompt_tokens ?? json.usage?.total_tokens ?? null;
 
         const data = json.data;
         if (!Array.isArray(data) || data.length !== texts.length) {
@@ -268,6 +276,19 @@ export interface EmbedResult {
 }
 
 /**
+ * provider 不返回 usage 时的 token 估算兜底。
+ *
+ * 用 2.5 字符 ≈ 1 token 粗估（中英混排的经验值）。精度不重要 ——
+ * embedding 单价比 chat 低一到两个数量级，这一项在成本报表里的作用是
+ * "确认它确实不是大头"，而不是精确计费。
+ */
+function estimateEmbedTokens(texts: string[]): number {
+    let chars = 0;
+    for (const t of texts) chars += t.length;
+    return Math.ceil(chars / 2.5);
+}
+
+/**
  * 批量向量化。
  *
  * 返回 null 的两种情况：没有可用 provider、或全部重试都失败。
@@ -290,12 +311,31 @@ export async function embedTexts(texts: string[]): Promise<EmbedResult | null> {
         let ok = false;
 
         for (let attempt = 0; attempt <= RETRIES; attempt++) {
+            const startedAt = Date.now();
+            lastBatchTokens = null;
             try {
                 vectors.push(...(await provider.embed(batch)));
                 ok = true;
+                // 按**批次**记账而不是按整次调用：重试过的批次会落多条，
+                // 这是刻意的 —— 失败重试真实地多花了一次 input token，
+                // 合并成一条会让"重试造成的浪费"从账上消失。
+                trackEmbedding({
+                    model: provider.model,
+                    inputTokens: lastBatchTokens ?? estimateEmbedTokens(batch),
+                    durationMs: Date.now() - startedAt,
+                    ok: true,
+                    skip: provider.kind === "local",
+                });
                 break;
             } catch (err) {
                 lastErr = err;
+                trackEmbedding({
+                    model: provider.model,
+                    inputTokens: estimateEmbedTokens(batch),
+                    durationMs: Date.now() - startedAt,
+                    ok: false,
+                    skip: provider.kind === "local",
+                });
                 // 简单退避，避免限流时连环撞墙
                 if (attempt < RETRIES) await new Promise((r) => setTimeout(r, 800));
             }

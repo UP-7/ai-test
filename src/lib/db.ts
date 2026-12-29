@@ -270,10 +270,16 @@ function ensureChunkTables(instance: Database.Database): void {
  *   摘要会和实际历史错位 —— 表现为模型保留着一些已经被删掉的"记忆"，极难排查。
  *   用 id 做锚点后，锚点找不到即判定缓存失效并整体重建，对历史重写天然免疫。
  *
- * usage_logs：每轮真实 token 消耗 + 压缩决策的留痕。
+ * usage_logs：每一次模型调用的真实 token 消耗 + 压缩决策的留痕。
  *   估算（estimateTokens）必须有真实值来校准，否则预算参数全是拍脑袋。
  *   刻意不加外键：onFinish 是流结束后异步触发的，此时会话可能已被用户删除，
  *   加了 FK 会让落库抛错并吞掉整条记录。用量数据独立于会话生命周期更合理。
+ *
+ *   ⚠️ 粒度是「一次模型调用」而不是「一轮对话」。这个区别很重要：
+ *   一轮对话内部除了主 streamText，还有摘要、查询改写、子 agent、embedding
+ *   等多次独立调用。早期只记主调用，导致成本被系统性低估，而且低估比例
+ *   随 agent 复杂度上升（work-reporter 自己就能跑 15 步）。
+ *   kind 标明调用属于哪个环节，trace_id 把同一次用户请求的所有调用串起来。
  */
 function ensureContextTables(instance: Database.Database): void {
     // 迁移：旧版用 covered_count（条数）做锚点，改为 covered_message_id（消息 id）。
@@ -304,27 +310,68 @@ function ensureContextTables(instance: Database.Database): void {
             session_id        TEXT    NOT NULL,
             user_id           TEXT    NOT NULL,
             model             TEXT    NOT NULL,
+            -- 归因维度
+            kind              TEXT    NOT NULL DEFAULT 'chat',
+            label             TEXT,
+            trace_id          TEXT,
             -- 真实用量（来自 provider）
             input_tokens      INTEGER,
             output_tokens     INTEGER,
             total_tokens      INTEGER,
             steps             INTEGER,
-            -- 压缩决策留痕（来自本地估算）
-            estimated_input   INTEGER NOT NULL,
-            level             TEXT    NOT NULL,
-            turns_kept        INTEGER NOT NULL,
-            turns_dropped     INTEGER NOT NULL,
-            folded_parts      INTEGER NOT NULL,
-            saved_tokens      INTEGER NOT NULL,
-            summary_tokens    INTEGER NOT NULL,
+            -- 压缩决策留痕（来自本地估算，仅 kind='chat' 有意义）
+            estimated_input   INTEGER NOT NULL DEFAULT 0,
+            level             TEXT    NOT NULL DEFAULT '',
+            turns_kept        INTEGER NOT NULL DEFAULT 0,
+            turns_dropped     INTEGER NOT NULL DEFAULT 0,
+            folded_parts      INTEGER NOT NULL DEFAULT 0,
+            saved_tokens      INTEGER NOT NULL DEFAULT 0,
+            summary_tokens    INTEGER NOT NULL DEFAULT 0,
             duration_ms       INTEGER,
+            ok                INTEGER NOT NULL DEFAULT 1,
             created_at        INTEGER NOT NULL
         );
+    `);
 
+    // ⚠️ 顺序约束：补列必须在建索引**之前**。
+    // 对已存在的老表，上面的 CREATE TABLE IF NOT EXISTS 是空操作 —— 新列
+    // 并不会凭空出现。此时若先执行 CREATE INDEX ... (trace_id)，SQLite 直接
+    // 报 "no such column: trace_id"，而这发生在模块顶层的建表阶段，
+    // 整个应用起不来。新库测不出这个问题，只有带存量数据的库才会炸。
+
+    // 迁移：给老库补上新增列。
+    //
+    // 这里用 ALTER TABLE 而不是 DROP 重建，和上面 context_summaries 的处理
+    // 刚好相反 —— 判断依据是**数据能不能重新生成**：摘要是纯缓存，丢了最多
+    // 多花一次调用；用量日志是唯一的历史成本记录，丢了就永远找不回来，
+    // 而且 SAFETY_RATIO 的校准全靠它的历史样本。
+    //
+    // 老行的 kind 走 DEFAULT 'chat' 是正确的：改造之前落库的本来就只有主调用。
+    const usageCols = new Set(
+        (instance.prepare(`PRAGMA table_info(usage_logs)`).all() as { name: string }[]).map(
+            (c) => c.name
+        )
+    );
+    const addColumn = (name: string, ddl: string): void => {
+        if (usageCols.size > 0 && !usageCols.has(name)) {
+            instance.exec(`ALTER TABLE usage_logs ADD COLUMN ${ddl};`);
+        }
+    };
+    addColumn('kind', `kind TEXT NOT NULL DEFAULT 'chat'`);
+    addColumn('label', `label TEXT`);
+    addColumn('trace_id', `trace_id TEXT`);
+    addColumn('ok', `ok INTEGER NOT NULL DEFAULT 1`);
+
+    // 索引放最后：此刻无论新库还是老库，所有列都已就位
+    instance.exec(`
         CREATE INDEX IF NOT EXISTS idx_usage_logs_user_created
             ON usage_logs(user_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_usage_logs_session
             ON usage_logs(session_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_usage_logs_trace
+            ON usage_logs(trace_id);
+        CREATE INDEX IF NOT EXISTS idx_usage_logs_kind
+            ON usage_logs(user_id, kind, created_at DESC);
     `);
 }
 
@@ -638,56 +685,144 @@ export const contextSummaryRepo = {
 
 // ---------- 用量日志 ----------
 
+/**
+ * 调用环节。分账的一级归因维度。
+ *
+ * 枚举保持粗粒度（固定这几类，便于按维度出报表），更细的区分放 label，
+ * 例如 kind='subagent' + label='codeReview'。
+ * 不把两者编成 'subagent:codeReview' 一个字符串，是因为报表要 GROUP BY 一级
+ * 维度，字符串拼接会逼着查询去做 substr / LIKE，索引也用不上。
+ */
+export type UsageKind = 'chat' | 'summary' | 'rewrite' | 'subagent' | 'embedding';
+
 export type UsageLogInput = {
     sessionId: string;
     userId: string;
     model: string;
+    kind: UsageKind;
+    /** 同一 kind 下的细分标识，如 codeReview / workReporter */
+    label?: string;
+    /** 同一次用户请求内所有调用共享，为空表示在请求上下文之外发生（如离线索引） */
+    traceId?: string | null;
     inputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
     steps?: number;
-    estimatedInput: number;
-    level: string;
-    turnsKept: number;
-    turnsDropped: number;
-    foldedParts: number;
-    savedTokens: number;
-    summaryTokens: number;
+    /** 调用是否成功。失败的调用同样花钱，必须记 */
+    ok?: boolean;
+    /** 以下压缩指标仅 kind='chat' 有意义，其余环节留空 */
+    estimatedInput?: number;
+    level?: string;
+    turnsKept?: number;
+    turnsDropped?: number;
+    foldedParts?: number;
+    savedTokens?: number;
+    summaryTokens?: number;
     durationMs?: number;
+};
+
+export type UsageByKind = {
+    kind: string;
+    label: string | null;
+    calls: number;
+    inputTokens: number;
+    outputTokens: number;
 };
 
 export const usageRepo = {
     log(input: UsageLogInput): void {
         db.prepare(
             `INSERT INTO usage_logs (
-                session_id, user_id, model,
-                input_tokens, output_tokens, total_tokens, steps,
+                session_id, user_id, model, kind, label, trace_id,
+                input_tokens, output_tokens, total_tokens, steps, ok,
                 estimated_input, level, turns_kept, turns_dropped,
                 folded_parts, saved_tokens, summary_tokens, duration_ms, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             input.sessionId,
             input.userId,
             input.model,
+            input.kind,
+            input.label ?? null,
+            input.traceId ?? null,
             input.inputTokens ?? null,
             input.outputTokens ?? null,
             input.totalTokens ?? null,
             input.steps ?? null,
-            input.estimatedInput,
-            input.level,
-            input.turnsKept,
-            input.turnsDropped,
-            input.foldedParts,
-            input.savedTokens,
-            input.summaryTokens,
+            input.ok === false ? 0 : 1,
+            input.estimatedInput ?? 0,
+            input.level ?? '',
+            input.turnsKept ?? 0,
+            input.turnsDropped ?? 0,
+            input.foldedParts ?? 0,
+            input.savedTokens ?? 0,
+            input.summaryTokens ?? 0,
             input.durationMs ?? null,
             Date.now()
         );
     },
 
     /**
+     * 按环节分账：各 kind / label 消耗了多少。
+     *
+     * 这是整个分账的主报表 —— 回答"辅助调用占总成本多少"。
+     * 如果摘要环节占比明显，说明"摘要用便宜小模型"这个决策有数据支撑；
+     * 如果子 agent 占大头，说明真正该优化的不是主链路的上下文压缩。
+     */
+    byKind(userId: string, sinceMs?: number): UsageByKind[] {
+        const since = sinceMs ?? 0;
+        return db
+            .prepare(
+                `SELECT kind,
+                        label,
+                        COUNT(*)                        as calls,
+                        COALESCE(SUM(input_tokens), 0)  as inputTokens,
+                        COALESCE(SUM(output_tokens), 0) as outputTokens
+                 FROM usage_logs
+                 WHERE user_id = ? AND created_at >= ?
+                 GROUP BY kind, label
+                 ORDER BY inputTokens + outputTokens DESC`
+            )
+            .all(userId, since) as UsageByKind[];
+    },
+
+    /**
+     * 一次用户请求的真实总消耗（含该请求内的全部辅助调用与子 agent）。
+     *
+     * 这正是加 trace_id 之前拿不到的数字：此前只能看到主调用那一行。
+     */
+    traceTotals(traceId: string): {
+        calls: number;
+        inputTokens: number;
+        outputTokens: number;
+        failed: number;
+    } {
+        const row = db
+            .prepare(
+                `SELECT COUNT(*)                        as calls,
+                        COALESCE(SUM(input_tokens), 0)  as inputTokens,
+                        COALESCE(SUM(output_tokens), 0) as outputTokens,
+                        COALESCE(SUM(1 - ok), 0)        as failed
+                 FROM usage_logs WHERE trace_id = ?`
+            )
+            .get(traceId) as {
+                calls: number;
+                inputTokens: number;
+                outputTokens: number;
+                failed: number;
+            };
+        return row ?? { calls: 0, inputTokens: 0, outputTokens: 0, failed: 0 };
+    },
+
+    /**
      * 估算准确度校准：对比本地 estimateTokens 与 provider 返回的真实 input_tokens。
      * ratio > 1 说明估算偏保守（实际更少），< 1 说明估算偏乐观（有爆窗风险）。
+     *
+     * ⚠️ 必须限定 kind='chat'。estimated_input 只在主链路有意义 ——
+     * 摘要、改写、子 agent 这些环节不走 allocateBudget，这一列是 0。
+     * 把它们混进来会把 avgEstimated 拉低、ratio 虚低，反过来诱导
+     * SAFETY_RATIO 被调得过于保守。这是加 kind 字段后必须同步修的旧查询：
+     * 新增一个维度，等于让所有既有聚合查询的默认全表范围变得不再正确。
      */
     calibration(userId: string, limit = 200): {
         samples: number;
@@ -702,7 +837,7 @@ export const usageRepo = {
                         AVG(input_tokens)    as avgActual
                  FROM (
                     SELECT estimated_input, input_tokens FROM usage_logs
-                    WHERE user_id = ? AND input_tokens IS NOT NULL
+                    WHERE user_id = ? AND kind = 'chat' AND input_tokens IS NOT NULL
                     ORDER BY created_at DESC LIMIT ?
                  )`
             )
@@ -723,25 +858,35 @@ export const usageRepo = {
         };
     },
 
-    /** 某会话的累计消耗，用于前端展示"这个会话花了多少" */
+    /**
+     * 某会话的累计消耗，用于前端展示"这个会话花了多少"。
+     *
+     * turns 只数 kind='chat' —— 一轮对话内部会产生多条日志，
+     * 直接 COUNT(*) 会把"轮数"算成"调用次数"，数字凭空翻几倍。
+     * token 则要全 kind 累加：辅助调用的钱也是这个会话花的。
+     */
     sessionTotals(sessionId: string): {
         turns: number;
+        calls: number;
         inputTokens: number;
         outputTokens: number;
     } {
         const row = db
             .prepare(
-                `SELECT COUNT(*) as turns,
+                `SELECT SUM(CASE WHEN kind = 'chat' THEN 1 ELSE 0 END) as turns,
+                        COUNT(*)                        as calls,
                         COALESCE(SUM(input_tokens), 0)  as inputTokens,
                         COALESCE(SUM(output_tokens), 0) as outputTokens
                  FROM usage_logs WHERE session_id = ?`
             )
             .get(sessionId) as {
-                turns: number;
+                turns: number | null;
+                calls: number;
                 inputTokens: number;
                 outputTokens: number;
             };
-        return row ?? { turns: 0, inputTokens: 0, outputTokens: 0 };
+        if (!row) return { turns: 0, calls: 0, inputTokens: 0, outputTokens: 0 };
+        return { ...row, turns: row.turns ?? 0 };
     },
 };
 

@@ -14,10 +14,10 @@
  * 2. **只摘要、不保真**：摘要里明确要求保留"决定、结论、未完成事项、用户偏好"，
  *    丢弃寒暄和工具的中间输出。上下文管理的本质是取舍，不是无损压缩。
  */
-import { generateText } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 import type { ModelMessage } from 'ai';
 import { contextSummaryRepo } from '@/lib/db';
+import { trackedGenerateText } from '@/lib/usage/track';
 import { estimateTokens } from './tokens';
 
 // ========== 配置 ==========
@@ -234,15 +234,22 @@ export async function buildHistorySummary(
         : `待压缩的对话：\n${source}`;
 
     try {
-        const { text } = await generateText({
-            // 必须 .chat()：直接 client(id) 会走 Responses API，DeepSeek 只实现了 Chat Completions
-            model: getClient().chat(SUMMARY_MODEL),
-            system: SYSTEM_PROMPT,
-            prompt,
-            temperature: 0.2,
-            maxOutputTokens: MAX_SUMMARY_TOKENS,
-            abortSignal: AbortSignal.timeout(TIMEOUT_MS),
-        });
+        // 走 trackedGenerateText 而不是裸 generateText：摘要是**压缩带来的新开销**，
+        // 不记账的话，"压缩省了多少 token"这个数字天然偏乐观 ——
+        // 省下的是主调用的 input，花出去的是这次额外调用，两边不在一本账上
+        // 就会得出"压缩永远划算"的错误结论。
+        const { text } = await trackedGenerateText(
+            { kind: 'summary', model: SUMMARY_MODEL, sessionId },
+            {
+                // 必须 .chat()：直接 client(id) 会走 Responses API，DeepSeek 只实现了 Chat Completions
+                model: getClient().chat(SUMMARY_MODEL),
+                system: SYSTEM_PROMPT,
+                prompt,
+                temperature: 0.2,
+                maxOutputTokens: MAX_SUMMARY_TOKENS,
+                abortSignal: AbortSignal.timeout(TIMEOUT_MS),
+            }
+        );
 
         const summary = text.trim();
         if (!summary) throw new Error('empty summary');

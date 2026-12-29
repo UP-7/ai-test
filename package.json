@@ -11,6 +11,7 @@
     "report:fresh": "tsx scripts/work-reporter/index.ts --fresh",
     "context:lab": "tsx scripts/context-lab.ts",
     "memory:lab": "tsx scripts/memory-lab.ts",
+    "usage:lab": "tsx scripts/usage-lab.ts",
     "rag:eval": "tsx scripts/rag-eval.ts",
     "rag:ab": "tsx scripts/rag-ab.ts",
     "rag:e2e": "tsx scripts/rag-e2e.ts",

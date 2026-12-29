@@ -7,8 +7,9 @@
  * LLM 自主决定：收集哪些 Git 信息 → 分析重点 → 组织输出。
  * 不再硬编码步骤顺序。
  */
-import { generateText, tool } from "ai";
+import { tool } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
+import { trackedGenerateText } from "@/lib/usage/track";
 import { z } from "zod";
 import { execSync } from "child_process";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
@@ -315,13 +316,20 @@ export async function runWorkReporterAgent(
     userRequest: string
 ): Promise<WorkReporterResult> {
     try {
-        const result = await generateText({
-            model: deepseek.chat(MODEL),
-            system: SYSTEM_PROMPT,
-            prompt: userRequest,
-            tools: agentTools as any,
-            maxSteps: 15, // 最多 15 步工具调用
-        } as any);
+        // 这是全项目最该记账的一处：它自己就是个 agent，一次调用内部
+        // 最多跑 15 步工具循环。而它又是以工具的形式被主 agent 调用的 ——
+        // 主 streamText 的 usage 里只会体现"调了一个工具"，这 15 步的
+        // token 完全不可见。漏掉它，成本低估的幅度随任务复杂度放大。
+        const result = await trackedGenerateText(
+            { kind: "subagent", label: "workReporter", model: MODEL },
+            {
+                model: deepseek.chat(MODEL),
+                system: SYSTEM_PROMPT,
+                prompt: userRequest,
+                tools: agentTools as any,
+                maxSteps: 15, // 最多 15 步工具调用
+            } as any
+        );
 
         const text = result.text || '';
         const steps = (result as any).steps || [];
