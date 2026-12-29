@@ -328,8 +328,56 @@ function ensureContextTables(instance: Database.Database): void {
     `);
 }
 
+/**
+ * 长期记忆表。
+ *
+ * 原先存在 data/memory/<userId>.json，换过来是为了解决两个真问题：
+ *
+ * 1. **并发写丢数据**：旧实现是 load → push → writeFileSync 的
+ *    read-modify-write，中间没有任何锁。两个请求同时写，后写的会把先写的
+ *    覆盖掉。而且 writeFileSync 不是原子操作，写到一半进程挂掉文件就坏了。
+ *    SQLite 的单条 UPSERT 天然原子。
+ *
+ * 2. **矛盾累积**：旧实现只有 push，没有 update / delete。用户 1 月说
+ *    "我用 Vue"、6 月说"转 React 了"，两条会同时留在 system prompt 里，
+ *    模型看到互相矛盾的事实，行为不可预测。这是长期记忆最典型的失败模式 ——
+ *    比"存不下"严重得多，因为它静默地劣化模型表现。
+ *
+ * === topic 是这张表的核心 ===
+ *
+ * UNIQUE(user_id, kind, topic) + UPSERT 的组合，让"同一主题的新认知覆盖旧认知"
+ * 成为写入时的默认行为。矛盾在产生的那一刻就被消灭，而不是靠事后清理。
+ *
+ * 选择 topic 的责任交给模型（见 tools/memory.ts 的 description）：
+ * 记"用户用 Vue"和"用户用 React"时都该给 topic="前端框架"。
+ * 这件事模型做得并不完美，但即便 topic 选错，退化结果也只是回到旧实现的
+ * "多存一条"，不会比原来更糟 —— 这是一个安全的失败方向。
+ *
+ * 不加外键到 users：记忆是用户级资产，删号场景由上层显式清理即可，
+ * 不值得为此在每次写入时付外键检查的成本。
+ */
+function ensureMemoryTables(instance: Database.Database): void {
+    instance.exec(`
+        CREATE TABLE IF NOT EXISTS memories (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id    TEXT NOT NULL CHECK(length(user_id) > 0),
+            kind       TEXT NOT NULL CHECK(kind IN ('preference', 'fact')),
+            topic      TEXT NOT NULL CHECK(length(topic) > 0),
+            content    TEXT NOT NULL CHECK(length(content) > 0),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(user_id, kind, topic)
+        );
+
+        -- 注入 prompt 时按 updated_at 取最近 N 条，方向要和查询一致
+        CREATE INDEX IF NOT EXISTS idx_memories_user_updated
+            ON memories(user_id, updated_at DESC);
+    `);
+}
+
 ensureChunkTables(db);
 ensureContextTables(db);
+ensureMemoryTables(db);
 
 /** 本机 SQLite 是否成功建起了 FTS5 索引表 */
 let _ftsAvailable: boolean | null = null;
@@ -694,5 +742,126 @@ export const usageRepo = {
                 outputTokens: number;
             };
         return row ?? { turns: 0, inputTokens: 0, outputTokens: 0 };
+    },
+};
+
+// ---------- 长期记忆 ----------
+
+export type MemoryKind = 'preference' | 'fact';
+
+export type DbMemory = {
+    id: number;
+    kind: MemoryKind;
+    topic: string;
+    content: string;
+    created_at: number;
+    updated_at: number;
+};
+
+/**
+ * 单个用户最多保留的记忆条数。
+ *
+ * 这个上限是必须的，而且理由和"省空间"无关：记忆是**全量拼进 system prompt**
+ * 的，而 system 不受上下文压缩管辖（压缩只处理 history）。没有上限的话，
+ * 记忆会成为唯一一条可以无限增长、且绕过所有预算控制的路径。
+ *
+ * 40 条按每条 ~20 字估算约 800 token，相对 36K 的历史预算是可接受的占比。
+ */
+export const MAX_MEMORIES_PER_USER = 40;
+
+export const memoriesRepo = {
+    /**
+     * 写入一条记忆。同一 (user, kind, topic) 已存在则**覆盖**。
+     *
+     * 整个操作包在事务里：UPSERT 和 LRU 淘汰必须一起成功或一起失败，
+     * 否则可能出现"写进去了但没淘汰"导致条数越界，或者反过来先淘汰了
+     * 却写入失败，白白丢一条旧记忆。
+     *
+     * @returns 被覆盖则 replaced=true；因超限被淘汰的条数 evicted
+     */
+    upsert(input: {
+        userId: string;
+        kind: MemoryKind;
+        topic: string;
+        content: string;
+    }): { replaced: boolean; evicted: number; total: number } {
+        const { userId, kind, topic, content } = input;
+        const now = Date.now();
+
+        const run = db.transaction(() => {
+            const existing = db
+                .prepare(
+                    `SELECT id FROM memories
+                     WHERE user_id = ? AND kind = ? AND topic = ?`
+                )
+                .get(userId, kind, topic) as { id: number } | undefined;
+
+            db.prepare(
+                `INSERT INTO memories (user_id, kind, topic, content, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(user_id, kind, topic) DO UPDATE SET
+                    content    = excluded.content,
+                    updated_at = excluded.updated_at`
+            ).run(userId, kind, topic, content, now, now);
+
+            // LRU 淘汰：保留最近更新的 MAX 条。用 id 做第二排序键是必要的 ——
+            // 同一毫秒内写入的多条 updated_at 完全相同，只按它排序结果不稳定，
+            // 淘汰哪一条会变成随机行为。
+            const evicted = db
+                .prepare(
+                    `DELETE FROM memories
+                     WHERE user_id = ?
+                       AND id NOT IN (
+                           SELECT id FROM memories WHERE user_id = ?
+                           ORDER BY updated_at DESC, id DESC LIMIT ?
+                       )`
+                )
+                .run(userId, userId, MAX_MEMORIES_PER_USER).changes;
+
+            const total = (
+                db
+                    .prepare(`SELECT COUNT(*) as n FROM memories WHERE user_id = ?`)
+                    .get(userId) as { n: number }
+            ).n;
+
+            return { replaced: Boolean(existing), evicted, total };
+        });
+
+        return run();
+    },
+
+    /** 按用户列出全部记忆，最近更新的在前 */
+    list(userId: string): DbMemory[] {
+        return db
+            .prepare(
+                `SELECT id, kind, topic, content, created_at, updated_at
+                 FROM memories WHERE user_id = ?
+                 ORDER BY updated_at DESC, id DESC`
+            )
+            .all(userId) as DbMemory[];
+    },
+
+    /**
+     * 按主题删除。
+     *
+     * 不传 kind 时删该主题下的所有记忆 —— 用户说"别记我的前端框架了"，
+     * 不该要求他还得分清这是 preference 还是 fact。
+     */
+    forget(userId: string, topic: string, kind?: MemoryKind): number {
+        if (kind) {
+            return db
+                .prepare(
+                    `DELETE FROM memories WHERE user_id = ? AND topic = ? AND kind = ?`
+                )
+                .run(userId, topic, kind).changes;
+        }
+        return db
+            .prepare(`DELETE FROM memories WHERE user_id = ? AND topic = ?`)
+            .run(userId, topic).changes;
+    },
+
+    /** 清空某用户的全部记忆 */
+    clear(userId: string): number {
+        return db.prepare(`DELETE FROM memories WHERE user_id = ?`).run(userId).changes;
     },
 };

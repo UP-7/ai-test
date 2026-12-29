@@ -420,8 +420,9 @@ ${nowLine}
 - 不要用 readFile 去猜附件路径，附件只能通过 readAttachment / searchKnowledge 访问
 
 【记忆系统】
-- remember(type, content) - 记住用户偏好或事实。当用户明确说"记住xxx"或表达偏好时使用
-- recall() - 查看已记住的信息
+- remember(type, topic, content) - 记住用户偏好或事实。当用户明确说"记住xxx"或表达偏好时使用
+- forget(topic) - 忘记某主题的记忆。用户说"别记xxx了"时使用
+- recall() - 查看已记住的信息（含主题键）
 
 【Git 操作】
 - gitStatus / gitDiff / gitLog / gitBranch / gitNewBranch / gitAdd / gitCommit / gitPush
@@ -438,7 +439,8 @@ ${nowLine}
 
 【规则】：
 - 禁止编造数据
-- 用户表达偏好时，主动用 remember 工具记住${memory}${attachmentList}`;
+- 用户表达偏好时，主动用 remember 工具记住；同一主题请复用同一个 topic，新内容会自动覆盖旧的
+- 下面【用户偏好】【已知信息】里每条以 [主题] 开头，那就是该条记忆的 topic${memory}${attachmentList}`;
 
         // ---------- 上下文管理 ----------
         // 在这里才做压缩，而不是更早：附件注入、记忆、附件清单都已经落进
