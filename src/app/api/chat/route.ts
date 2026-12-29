@@ -376,7 +376,18 @@ export const POST = async (req: Request) => {
         const memory = memoryContext(user.id);
         const attachmentList = buildHistoryAttachmentList(historyAttachments);
 
+        // 模型自身没有时钟，system prompt 里不给日期，它就只能按训练数据猜，
+        // 而且会以陈述句的口气猜错。凡是涉及"这周""最近""还有几天"的问题都会偏。
+        const timeZone = process.env.APP_TIMEZONE ?? 'Asia/Shanghai';
+        const nowLine = `当前时间：${new Date().toLocaleString('zh-CN', {
+            timeZone,
+            dateStyle: 'full',
+            timeStyle: 'short',
+        })}（${timeZone}）。涉及日期计算时一律以此为准，不要依据训练数据推测当前时间。`;
+
         const baseSystem = `你是一个 AI 助手，帮助用户完成开发任务。
+
+${nowLine}
 
 你有以下工具：
 【信息查询】
